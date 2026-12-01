@@ -1,77 +1,33 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -e
 
-: "${STATE_BUCKET:?STATE_BUCKET is required}"
-: "${PLAN_EXIT_CODE:?PLAN_EXIT_CODE is required}"
-: "${SLACK_WEBHOOK_URL:?SLACK_WEBHOOK_URL is required}"
-
-STATUS_KEY="todoapp/github-actions/drift-status.txt"
-
+# 1. Determine the Terraform result
 case "$PLAN_EXIT_CODE" in
-  0) CURRENT_STATUS="SUCCESS" ;;
-  2) CURRENT_STATUS="DRIFT" ;;
-  *) CURRENT_STATUS="FAILURE" ;;
+  0) STATUS="SUCCESS"; MESSAGE="✅ Infrastructure is healthy" ;;
+  2) STATUS="DRIFT";   MESSAGE="⚠️ Terraform detected changes" ;;
+  *) STATUS="FAILURE"; MESSAGE="❌ Terraform check failed" ;;
 esac
 
-echo "Current status: $CURRENT_STATUS"
+# 2. Read the previous status from S3
+S3_PATH="s3://$STATE_BUCKET/todoapp/github-actions/drift-status.txt"
 
-# Read the previous status from S3.
-if aws s3api get-object \
-  --bucket "$STATE_BUCKET" \
-  --key "$STATUS_KEY" \
-  /tmp/drift-previous.txt \
-  >/dev/null 2>/tmp/drift-s3-error.txt; then
+PREVIOUS=$(aws s3 cp "$S3_PATH" - 2>/dev/null || echo "UNKNOWN")
 
-  PREVIOUS_STATUS=$(tr -d '\r\n' < /tmp/drift-previous.txt)
-
-elif grep -Eqi 'NoSuchKey|Not Found|404' /tmp/drift-s3-error.txt; then
-  PREVIOUS_STATUS="UNKNOWN"
-
-else
-  cat /tmp/drift-s3-error.txt >&2
-  exit 1
-fi
-
-echo "Previous status: $PREVIOUS_STATUS"
-
-if [ "$CURRENT_STATUS" = "$PREVIOUS_STATUS" ]; then
-  echo "Status unchanged. No Slack notification."
+# 3. Stop if nothing changed
+if [ "$STATUS" = "$PREVIOUS" ]; then
+  echo "No status change. Skipping Slack."
   exit 0
 fi
 
-RUN_URL="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+# 4. Send Slack notification
+RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-case "$CURRENT_STATUS" in
-  SUCCESS)
-    MESSAGE="✅ Terraform infrastructure check is healthy."
-    ;;
-  DRIFT)
-    MESSAGE="⚠️ Terraform detected infrastructure changes."
-OAOAOAOAOAOAOAOAOA    ;;
-  FAILURE)
-OAOAOA    MESSAGE="❌ Terraform check failed."
-OAOAOA    ;;
-esac
+jq -n --arg text "$MESSAGE | $RUN_URL" '{text: $text}' |
+  curl -fsS -H "Content-Type: application/json" \
+    -d @- "$SLACK_WEBHOOK_URL"
 
-OAOAOAMESSAGE="${MESSAGE}
-Previous status: ${PREVIOUS_STATUS}
-Report: ${RUN_URL}"
+# 5. Save the current status
+echo "$STATUS" | aws s3 cp - "$S3_PATH"
 
-OAOAOAPAYLOAD=$(python3 -c \
-  'import json,sys; print(json.dumps({"text": sys.stdin.read()}))' \
-  <<< "$MESSAGE")
-
-curl --fail-with-body --silent --show-error \
-  -X POST \
-  -H "Content-Type: application/json" \
-  --data "$PAYLOAD" \
-  "$SLACK_WEBHOOK_URL"
-
-printf '%s\n' "$CURRENT_STATUS" > /tmp/drift-current.txt
-
-aws s3 cp \
-  /tmp/drift-current.txt \
-  "s3://${STATE_BUCKET}/${STATUS_KEY}"
-
-echo "Slack notification sent. Status saved."
+echo "Notification sent: $STATUS"
 
