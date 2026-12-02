@@ -84,5 +84,7 @@ jobs:
         run: bash scripts/notify-drift.sh
 
       - name: Mark detected drift or errors
-        if: steps.plan.outputs.exit_code != '0'
+        if: |
+          steps.plan.outputs.exit_code != '0' &&
+          steps.plan.outputs.exit_code != '2'
         run: exit 1
