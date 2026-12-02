@@ -2,61 +2,54 @@
 
 ## Purpose
 
-The workflow in `.github/workflows/deploy.yml` validates the application and deploys approved builds to Amazon ECS.
+The application workflow in `.github/workflows/deploy.yml` builds, tests, analyses, packages, and deploys the Todo application to Amazon ECS. A separate drift workflow checks the Terraform-managed infrastructure without applying changes.
 
-It uses GitHub-hosted `ubuntu-latest` runners. Every job receives a new temporary runner, so the application artifact is transferred between jobs through GitHub Actions artifacts.
+The workflows run on GitHub-hosted `ubuntu-latest` runners.
 
-## Workflow overview
+## Application workflow overview
 
 ```text
-Checkout → Java 21 → Maven build, tests and Checkstyle → SonarQube Cloud
-         → Upload JAR → Download JAR → AWS authentication
-         → Docker image → ECR → ECS task definition → ECS deployment
+Checkout → Java 21 → Maven / Checkstyle / SonarQube Cloud Quality Gate
+         → Upload JAR → Download JAR → AWS OIDC
+         → Docker build → Amazon ECR → ECS deployment script
 ```
 
-## Triggers
-
-The workflow supports two events:
+## Application workflow triggers
 
 | Event | `build-test-scan` | `deploy` |
 | --- | --- | --- |
 | Push to `github-actions` | Runs | Runs |
 | Pull request to `github-actions` | Runs | Skipped |
 
-The deployment condition is:
+The deployment condition in `deploy.yml` is:
 
 ```yaml
 if: github.ref == 'refs/heads/github-actions' && github.event_name != 'pull_request'
 ```
 
-This prevents pull requests from changing AWS resources. As a result, only pushes to the `github-actions` branch perform deployment.
+The application workflow does not currently declare `workflow_dispatch`. Use a push to `github-actions` to trigger an application deployment.
 
 ## Permissions and environment
 
-The workflow grants the GitHub token read-only repository access:
+The validation job uses read-only repository access. The deployment job requests the additional OIDC permission needed to assume an AWS IAM role:
 
 ```yaml
 permissions:
   contents: read
+  id-token: write
 ```
 
-The `deploy` job is assigned to the `production` GitHub environment. This makes it possible to add environment protection rules or keep deployment secrets at environment scope if required.
+The `deploy` job is assigned to the `production` GitHub environment. Its AWS role is configured through the `AWS_ROLE_ARN` GitHub Variable.
 
 ## Job 1: `build-test-scan`
 
-This job validates the application before any AWS deployment.
+### Checkout and Java setup
 
-### Checkout
+The job checks out the complete Git history (`fetch-depth: 0`) and configures Temurin Java 21 with Maven caching.
 
-`actions/checkout` downloads the repository. `fetch-depth: 0` provides the complete Git history required for accurate SonarQube Cloud analysis.
+### Build, tests, Checkstyle, and SonarQube Cloud
 
-### Java setup
-
-`actions/setup-java` installs Temurin Java 21 and enables the Maven dependency cache.
-
-### Build, test, Checkstyle, and analysis
-
-The current workflow runs one Maven command:
+Maven verification, Checkstyle, and SonarQube Cloud analysis run in a single step:
 
 ```bash
 mvn clean verify \
@@ -69,105 +62,111 @@ mvn clean verify \
   -Dsonar.qualitygate.wait=true
 ```
 
-The real organization and project keys are loaded from GitHub Variables. The authentication token is loaded from the `SONAR_TOKEN` secret.
-
-`sonar.qualitygate.wait=true` keeps the job running until SonarQube Cloud returns the Quality Gate result. If the gate fails, the job fails and deployment does not start.
+The real SonarQube organization and project keys come from GitHub Variables; `SONAR_TOKEN` comes from GitHub Secrets. A failed Quality Gate prevents deployment.
 
 ### Artifact upload
 
-The completed JAR is uploaded with:
-
-| Setting | Value |
-| --- | --- |
-| Artifact name | `todolist-app-1.0.0` |
-| Source path | `target/*.jar` |
+The job uploads the built JAR as artifact `todolist-app-1.0.0` from `target/*.jar`.
 
 ## Job 2: `deploy`
 
-The second job has `needs: build-test-scan`, so it starts only after the validation job succeeds.
-
-### Artifact download
-
-Because this job runs on a different runner, it downloads `todolist-app-1.0.0` into `target/`. The Dockerfile can then copy the JAR into the image.
+The `deploy` job requires successful completion of `build-test-scan`. It checks out the repository and downloads the JAR artifact into `target/` because jobs use different runners.
 
 ### AWS authentication
 
-`aws-actions/configure-aws-credentials` uses:
+The job authenticates through GitHub Actions OpenID Connect (OIDC) using `aws-actions/configure-aws-credentials@v4`.
 
-- `AWS_ACCESS_KEY_ID` from GitHub Secrets;
-- `AWS_SECRET_ACCESS_KEY` from GitHub Secrets;
-- `AWS_REGION` from GitHub Variables.
+- `AWS_ROLE_ARN` — AWS IAM role ARN, manually saved as a GitHub Variable.
+- `AWS_REGION` — AWS region, manually saved as a GitHub Variable.
 
-The credentials belong to an AWS IAM identity with permission to push to ECR, register an ECS task definition, update the ECS service, and pass the ECS execution role.
+The role is assumed using an OIDC token (`id-token: write`). The deployment workflow does not require `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` secrets.
 
 ### ECR image
 
-The workflow logs in to ECR, builds the Docker image, and tags it with the workflow run number:
+The job logs in to ECR, builds the Docker image, and tags it with `github.run_number`:
 
 ```text
 ECR_REGISTRY/ECR_REPOSITORY:GITHUB_RUN_NUMBER
 ```
 
-The complete image URI is saved as a step output for the next step.
+The complete image URI is passed to the deployment script through `IMAGE_URI`.
 
-### ECS task definition
+### ECS deployment script
 
-`aws-actions/amazon-ecs-render-task-definition` reads:
+Instead of using separate ECS render/deploy GitHub Actions, the workflow runs:
 
-```text
-aws/task-definition-template.json
+```bash
+bash scripts/deploy-ecs.sh
 ```
 
-It replaces `IMAGE_URI_PLACEHOLDER` for the container named by `CONTAINER_NAME`.
+It supplies:
 
-### ECS deployment
+- `IMAGE_URI` — ECR image produced by the workflow;
+- `ECS_CLUSTER` — cluster from GitHub Variable `CLUSTER`;
+- `ECS_SERVICE` — service from GitHub Variable `SERVICE`.
 
-`aws-actions/amazon-ecs-deploy-task-definition` registers the rendered task definition and updates:
+The script retrieves the AWS account ID using STS, replaces `IMAGE_URI_PLACEHOLDER` and `AWS_ACCOUNT_ID_PLACEHOLDER` in `aws/task-definition-template.json`, registers a new ECS task definition revision, updates the service, and waits for ECS stability.
 
-- the cluster from `CLUSTER`;
-- the service from `SERVICE`.
+## Infrastructure drift workflow
 
-`wait-for-service-stability: true` keeps the job running until ECS reports that the deployment is stable.
+The drift workflow is `.github/workflows/drift.yml` in the **`main`** branch. It uses `workflow_dispatch` and is triggered every five minutes through Amazon EventBridge. It can also be dispatched manually.
+
+The workflow checks out the **`github-actions`** branch so that drift checking uses this branch's `terraform/` configuration and `scripts/notify-drift.sh`.
+
+It then:
+
+1. Configures Terraform `1.10.5` and assumes the AWS IAM role through OIDC.
+2. Initializes the remote S3 backend using `TF_STATE_BUCKET`.
+3. Supplies the GitHub PAT as `TF_VAR_github_pat` from `GH_EVENTBRIDGE_PAT`.
+4. Runs `terraform plan -detailed-exitcode`.
+5. Uploads `terraform-drift-RUN_NUMBER` as an artifact retained for seven days.
+6. Runs `scripts/notify-drift.sh` to notify Slack only when the status changes.
+7. Marks the workflow failed if the Terraform exit code is not `0`.
+
+Terraform exit codes are `0` (no changes), `2` (changes detected), and `1` (error). Drift detection does **not** execute `terraform apply`.
+
+The notification script stores the previous result in:
+
+```text
+s3://TF_STATE_BUCKET/todoapp/github-actions/drift-status.txt
+```
+
+Status values are `SUCCESS`, `DRIFT`, and `FAILURE`. Slack messages contain a link to the GitHub Actions run.
 
 ## Required GitHub settings
 
-### Secrets
+Add configuration values manually in **Repository → Settings → Secrets and variables → Actions**.
+
+### Repository secrets
 
 | Name | Used by |
 | --- | --- |
-| `SONAR_TOKEN` | SonarQube Cloud analysis |
-| `AWS_ACCESS_KEY_ID` | AWS deployment |
-| `AWS_SECRET_ACCESS_KEY` | AWS deployment |
+| `SONAR_TOKEN` | SonarQube Cloud analysis in `deploy.yml` |
+| `GH_EVENTBRIDGE_PAT` | Passed to `TF_VAR_github_pat` in `drift.yml` |
+| `SLACK_WEBHOOK_URL` | Drift-status change notifications |
 
-### Variables
+### Repository variables
 
 | Name | Purpose |
 | --- | --- |
 | `SONAR_ORGANIZATION` | SonarQube Cloud organization key |
 | `SONAR_PROJECT_KEY` | SonarQube Cloud project key |
-| `AWS_REGION` | Region containing ECR and ECS |
-| `ECR_REPOSITORY` | ECR repository name |
-| `CONTAINER_NAME` | Container name in the task definition |
-| `SERVICE` | ECS service name |
-| `CLUSTER` | ECS cluster name |
+| `AWS_REGION` | AWS region (`us-east-1`) |
+| `AWS_ROLE_ARN` | IAM role assumed through OIDC |
+| `TF_STATE_BUCKET` | S3 bucket for Terraform state and drift status |
+| `ECR_REPOSITORY` | ECR repository name (`todo-app`) |
+| `SERVICE` | ECS service name (`todo-ecs-service`) |
+| `CLUSTER` | ECS cluster name (`newcluster`) |
 
-The workflow does not use `SONAR_HOST_URL`. SonarQube Cloud is the analysis service, so no self-hosted SonarQube server or EC2 instance is required.
+The same GitHub PAT is passed locally to Terraform through `TF_VAR_github_pat` and stored as the `GH_EVENTBRIDGE_PAT` secret for automated drift checks. It is not written into the repository.
 
-## Pull request note
+`SONAR_HOST_URL` is not required because this branch uses SonarQube Cloud.
 
-GitHub does not provide repository secrets to workflows created from untrusted forks. A pull request opened from a fork may therefore be unable to run the SonarQube Cloud step. This protects the secret from code controlled outside the repository.
+## Successful runs
 
-## Successful run
+A successful application deployment confirms that the Java build, quality checks, artifact transfer, ECR push, ECS task definition registration, and ECS service update completed.
 
-A complete deployment confirms that:
-
-- the project builds and tests on a clean runner;
-- Checkstyle and SonarQube Cloud analysis complete;
-- the Quality Gate passes;
-- the JAR is shared correctly between the two jobs;
-- the Docker image is pushed to ECR;
-- a new ECS task definition revision is registered;
-- the ECS service becomes stable with the new application image.
+A successful drift-check run with Terraform exit code `0` confirms no changes were detected at the time of that check. A detected drift (`2`) or execution failure marks the workflow failed and is recorded in its report artifact.
 
 ## References
 

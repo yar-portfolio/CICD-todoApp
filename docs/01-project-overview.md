@@ -2,121 +2,112 @@
 
 ## Purpose
 
-This branch delivers a Java Spring Boot Todo application to AWS with GitHub Actions. Terraform manages the AWS infrastructure, while the workflow handles application validation, image publishing, and deployment.
+This branch delivers a Java Spring Boot Todo application to AWS with GitHub Actions. Terraform manages the AWS infrastructure; the application workflow builds, verifies, scans, publishes, and deploys the application.
 
-The two processes are intentionally separate:
-
-- infrastructure changes are applied manually with Terraform;
-- application changes are delivered by GitHub Actions.
-
-This means Terraform does not run before every build and the application workflow does not recreate AWS resources on every push.
+Infrastructure provisioning and application delivery are separate. Terraform changes are applied manually, while an independent GitHub Actions workflow checks for infrastructure drift automatically.
 
 ## Architecture
 
-### Infrastructure flow
+### Infrastructure provisioning
 
 ```text
-Local workstation
-       ↓
-   Terraform
-       ↓
-Default VPC, security groups, ALB, ECR, ECS Fargate, IAM and CloudWatch
+Local workstation → Terraform bootstrap → Amazon S3 backend
+                  → Terraform → VPC resources, ALB, ECR, ECS, IAM, CloudWatch
 ```
 
-### Application delivery flow
+The default VPC and its subnets are reused; Terraform manages the application resources. The main Terraform state is stored in S3 with server-side encryption and native lockfiles.
+
+### Application delivery
 
 ```text
-GitHub repository
-       ↓
-GitHub Actions
-       ↓
-Maven, tests and Checkstyle
-       ↓
-SonarQube Cloud Quality Gate
-       ↓
-Docker image → Amazon ECR
-       ↓
-ECS task definition → ECS service
-       ↓
-Application Load Balancer
+GitHub (github-actions) → GitHub Actions → Maven and Checkstyle
+                        → SonarQube Cloud Quality Gate
+                        → Docker → Amazon ECR → ECS Fargate → ALB
 ```
+
+### Infrastructure drift monitoring
+
+```text
+EventBridge schedule → GitHub Actions drift.yml (main)
+                     → checkout github-actions → Terraform plan
+                     → S3 status tracking → Slack notification on status change
+```
+
+The EventBridge rule is scheduled every five minutes. The drift workflow uses remote Terraform state but does not modify AWS infrastructure.
 
 ## Responsibilities
 
 | Component | Responsibility |
 | --- | --- |
-| Terraform | Creates and updates the AWS infrastructure |
-| GitHub Actions | Builds, checks, packages, and deploys the application |
-| Maven | Compiles the project, runs tests, and creates the JAR |
-| Checkstyle | Produces the Java style report used by the analysis |
-| SonarQube Cloud | Analyses code quality and returns the Quality Gate result |
-| Docker | Packages the JAR into a consistent runtime image |
-| Amazon ECR | Stores versioned Docker images |
-| Amazon ECS Fargate | Runs the application container without a managed EC2 server |
-| Application Load Balancer | Provides the public HTTP entry point and health checks |
-| CloudWatch Logs | Stores logs produced by the ECS task |
+| Terraform bootstrap | Creates S3 backend resources and the IAM role used by GitHub Actions |
+| Terraform | Creates and updates application infrastructure |
+| Amazon S3 | Stores remote Terraform state, lockfiles, and previous drift status |
+| GitHub Actions deployment workflow | Builds, checks, packages, and deploys the application |
+| Maven / Checkstyle | Builds the application and generates code-style results |
+| SonarQube Cloud | Performs analysis and enforces the Quality Gate |
+| Docker / Amazon ECR | Packages and stores versioned application images |
+| Amazon ECS Fargate | Runs the deployed application container |
+| Application Load Balancer | Serves HTTP traffic and checks ECS target health |
+| CloudWatch Logs | Stores application container logs |
+| Amazon EventBridge | Triggers scheduled infrastructure drift checks |
+| GitHub Actions drift workflow | Runs Terraform plan and publishes the report |
+| Slack | Receives drift-status change notifications |
 
 ## First deployment
 
-The first deployment requires two separate actions:
+1. Apply the `bootstrap/` Terraform configuration.
+2. Copy the S3 bucket name and GitHub Actions IAM role ARN from bootstrap outputs.
+3. Initialize `terraform/` with the existing S3 bucket and supply `TF_VAR_github_pat` securely.
+4. Run `terraform apply` to create the application resources and EventBridge integration.
+5. Add the required GitHub Actions Variables and Secrets manually.
+6. Push to `github-actions` to build and deploy the first application image.
 
-1. Run Terraform locally to create the AWS resources.
-2. Push a commit to the `github-actions` branch to start the GitHub Actions workflow.
-
-Terraform does not automatically notify GitHub when `terraform apply` finishes. If there are no file changes to commit after the infrastructure is created, trigger the first deployment with an empty commit:
-
-```bash
-git switch github-actions
-git commit --allow-empty -m "ci: trigger first deployment"
-git push origin github-actions
-```
-
-The workflow builds the first application image, pushes it to the newly created ECR repository, and updates the ECS service.
-
-After the infrastructure exists, every normal push to `github-actions` starts the complete build and deployment flow.
+The initial ECS task definition references the `bootstrap` image tag. An initial stopped task is possible until the first application image is pushed and deployed.
 
 ## Workflow behaviour
 
-| Trigger | What happens |
+| Trigger | Result |
 | --- | --- |
-| Push to `github-actions` | Build, tests, analysis, image push, and ECS deployment |
-| Pull request to `github-actions` | Build, tests, and analysis without AWS deployment |
+| Push to `github-actions` | Build, tests, analysis, ECR push, and ECS deployment |
+| Pull request to `github-actions` | Build, tests, and analysis only |
+| EventBridge every five minutes | Trigger drift check workflow in `main` |
+| Manual `workflow_dispatch` of `drift.yml` | Run a drift check on demand |
 
-The `deploy` job depends on the successful completion of `build-test-scan`. A failed build, test, Checkstyle execution, SonarQube Cloud analysis, or Quality Gate stops the workflow before deployment.
+The `deploy` job runs only after `build-test-scan` succeeds. The drift workflow is independent of application deployment and does not execute `terraform apply`.
 
 ## AWS resources
 
-Terraform creates:
+Terraform manages the `todo-app` ECR repository, `newcluster` ECS cluster, `todo-ecs-service` Fargate service, `todo-task` task definition, `/ecs/todo-task` CloudWatch log group, ALB, target group, security groups, and ECS execution role.
 
-- an ECR repository named `todo-app`;
-- an ECS cluster named `newcluster`;
-- an ECS Fargate service named `todo-ecs-service`;
-- the initial `todo-task` task definition;
-- an Application Load Balancer, target group, and HTTP listener;
-- separate security groups for the load balancer and ECS tasks;
-- a CloudWatch log group named `/ecs/todo-task`;
-- an ECS task execution role named `ecsTaskExecutionRole`.
+The ALB listens on port `80` and forwards traffic to the application on port `8080`.
 
-The configuration reuses the default VPC and its subnets. The load balancer accepts HTTP traffic on port `80` and forwards it to the application on port `8080`.
+The `terraform/eventbridge.tf` configuration also creates the EventBridge schedule, API Destination, Connection, and IAM role needed to trigger the GitHub workflow.
 
 ## Repository layout
 
 | Path | Content |
 | --- | --- |
-| `.github/workflows/deploy.yml` | GitHub Actions CI/CD workflow |
-| `terraform/` | AWS infrastructure configuration |
-| `aws/task-definition-template.json` | Task definition template used for each deployment |
-| `Dockerfile` and `.dockerignore` | Container build configuration |
-| `pom.xml` | Maven project definition |
-| `src/` | Application code and tests |
-| `docs/` | Setup, architecture, deployment, and troubleshooting notes |
+| `.github/workflows/deploy.yml` | GitHub Actions application delivery workflow |
+| `bootstrap/` | S3 state bucket and GitHub Actions role |
+| `terraform/` | Application and EventBridge infrastructure |
+| `terraform/backend.tf` | Remote S3 backend with locking |
+| `terraform/eventbridge.tf` | EventBridge drift scheduling and GitHub API dispatch |
+| `scripts/deploy-ecs.sh` | ECS image rendering and deployment |
+| `scripts/notify-drift.sh` | Drift-status comparison and Slack notification |
+| `aws/task-definition-template.json` | ECS task definition template |
+| `Dockerfile` / `.dockerignore` | Container build configuration |
+| `pom.xml` / `src/` | Java application and tests |
+| `data/` | Local application data directory placeholder |
+| `docs/` | Setup, architecture, deployment, and troubleshooting |
+
+`.github/workflows/drift.yml` is stored in the `main` branch, where GitHub accepts the scheduled EventBridge workflow dispatch. It checks out `github-actions` for Terraform configuration and scripts.
 
 ## Important design decisions
 
-- GitHub-hosted runners are temporary, so no Ansible configuration is required for them.
-- SonarQube Cloud removes the need to run and maintain a separate SonarQube EC2 instance.
-- Terraform state is local and must be preserved outside Git.
-- Terraform ignores changes to the ECS service task definition because GitHub Actions registers a new revision during every deployment.
-- SQLite data is stored inside the running task and is not persistent across task replacement.
-
-These choices keep the project understandable and economical while preserving a complete infrastructure and CI/CD flow.
+- GitHub-hosted runners are temporary; Ansible is not needed to provision them.
+- SonarQube Cloud is used instead of a self-hosted SonarQube server.
+- GitHub Actions authenticates to AWS through OIDC and an IAM role, not static AWS access keys.
+- Terraform state is stored in S3 with locking; the bootstrap uses a separate state.
+- Infrastructure changes are manual, but drift detection runs automatically using Terraform plan.
+- Terraform ignores the ECS service task definition revision because GitHub Actions manages application revisions.
+- SQLite data in the ECS task is not persistent across task replacement.

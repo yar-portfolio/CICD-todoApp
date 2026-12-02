@@ -2,31 +2,31 @@
 
 ## Purpose
 
-Terraform creates the AWS resources used by the application. GitHub Actions publishes each new Docker image to Amazon ECR and updates the Amazon ECS service to run it.
+Terraform provisions the infrastructure, while GitHub Actions builds and publishes Docker images to Amazon ECR and deploys new ECS task definition revisions to Amazon ECS Fargate.
 
-The infrastructure and application deployment have different owners:
+## Responsibilities
 
 | Responsibility | Tool |
 | --- | --- |
-| Create ECR, ECS, ALB, security groups, IAM execution role, and logs | Terraform |
-| Build and push an application image | GitHub Actions |
-| Register a new task definition revision | GitHub Actions |
-| Update the ECS service to the new revision | GitHub Actions |
+| Create ECR, ECS, ALB, security groups, task execution role, and logs | Terraform |
+| Build and push a new application image | GitHub Actions |
+| Register a new task definition revision and update the ECS service | `scripts/deploy-ecs.sh` |
+| Trigger Terraform drift checks on a schedule | Amazon EventBridge |
 
 ## AWS resources
 
-| Resource | Current name or configuration |
+| Resource | Configuration |
 | --- | --- |
 | Region | `us-east-1` |
 | ECR repository | `todo-app` |
 | ECS cluster | `newcluster` |
 | ECS service | `todo-ecs-service` |
 | Task definition family | `todo-task` |
-| Container | `todo` on port `8080` |
+| Container | `todo`, port `8080` |
 | Launch type | Fargate |
-| CloudWatch log group | `/ecs/todo-task` |
-| Load balancer | `todo-ELB` on port `80` |
-| Target group | `todo-target-group` on port `8080` |
+| CloudWatch Logs | `/ecs/todo-task` |
+| Load balancer | `todo-ELB`, port `80` |
+| Target group | `todo-target-group`, port `8080` |
 | ECS task execution role | `ecsTaskExecutionRole` |
 
 ## Network flow
@@ -35,85 +35,66 @@ The infrastructure and application deployment have different owners:
 Internet → ALB port 80 → ECS task port 8080
 ```
 
-The load balancer security group accepts public HTTP traffic. The ECS security group accepts port `8080` only from the load balancer security group.
-
-The ECS task receives a public IP because the configuration uses the default VPC without a NAT gateway. Users still access the application through the load balancer.
+The load balancer security group allows public HTTP. The ECS task security group accepts port `8080` only from the load balancer security group. The service assigns public task IPs because it uses the default VPC without a NAT gateway.
 
 ## Image publishing
 
-The workflow builds the image after the build and Quality Gate pass.
-
-The image tag is the GitHub Actions run number:
+After validation and the SonarQube Cloud Quality Gate pass, the deployment job authenticates to ECR, builds the Docker image, and pushes it using the GitHub Actions run number:
 
 ```text
 AWS_ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/todo-app:GITHUB_RUN_NUMBER
 ```
 
-This provides a direct connection between a workflow run and the image it deployed.
-
-To verify a push in the AWS Console:
-
-1. Open **Amazon ECR**.
-2. Open the `todo-app` repository.
-3. Confirm that a new image tag matches the GitHub Actions run number.
+To verify the push, open the `todo-app` repository in Amazon ECR and check that the image tag matches the workflow run number.
 
 ## Task definition deployment
 
-The repository contains `aws/task-definition-template.json`. The workflow replaces its image placeholder with the new ECR image and registers a new revision of `todo-task`.
+The workflow invokes `scripts/deploy-ecs.sh`, passing `IMAGE_URI`, `ECS_CLUSTER`, and `ECS_SERVICE`.
 
-The template defines:
+The script:
 
-- Fargate compatibility;
-- Linux on x86-64;
-- `1024` CPU units;
-- `3072` MiB of memory;
-- container port `8080`;
-- the `ecsTaskExecutionRole` execution role;
-- CloudWatch Logs configuration.
+1. Retrieves the AWS account ID with `aws sts get-caller-identity`.
+2. Replaces `IMAGE_URI_PLACEHOLDER` and `AWS_ACCOUNT_ID_PLACEHOLDER` in `aws/task-definition-template.json`.
+3. Registers a new `todo-task` revision using `aws ecs register-task-definition`.
+4. Updates `todo-ecs-service` with `aws ecs update-service`.
+5. Waits for stability using `aws ecs wait services-stable`.
 
-After registering the revision, GitHub Actions updates `todo-ecs-service` and waits for the service to become stable.
+The ECS task definition template specifies Fargate, Linux/x86-64, `1024` CPU units, `3072` MiB memory, port `8080`, the ECS execution role, and CloudWatch Logs.
 
 ## Load balancer health
 
-The target group checks the application root path `/`. Status codes from `200` through `399` are considered healthy.
+The ALB target group checks `/` and accepts HTTP status codes `200` through `399` as healthy.
 
-To verify deployment in the AWS Console:
+To verify a deployment:
 
-1. Open **Amazon ECS** and select `newcluster`.
+1. Open Amazon ECS and select `newcluster`.
 2. Open `todo-ecs-service`.
-3. Check that one task is running.
-4. Open the **Deployments** or **Events** section and confirm that the latest deployment completed.
-5. Open the target group and confirm that the task target is healthy.
-6. Open the Terraform `application_url` output in a browser.
+3. Confirm the new task definition revision and that the task is running.
+4. Check the service **Events** and the load balancer target health.
+5. Open the Terraform `application_url` output in a browser.
 
-## CloudWatch logs
+## CloudWatch Logs
 
-Application logs are sent to:
-
-```text
-/ecs/todo-task
-```
-
-If a task stops or the target becomes unhealthy, open the latest log stream in CloudWatch Logs before changing the infrastructure.
+Application logs are stored under `/ecs/todo-task`. If a task stops or becomes unhealthy, inspect the latest ECS service events and CloudWatch log stream before changing the infrastructure.
 
 ## AWS access used by GitHub Actions
 
-Terraform creates the ECS task execution role used by the running task. It does not create the IAM user or access keys used by GitHub Actions.
+GitHub Actions uses OIDC to assume the AWS IAM role identified by the manually configured `AWS_ROLE_ARN` variable. The deployment workflow does not use static AWS access-key secrets.
 
-The GitHub Actions AWS identity needs permission to:
+The IAM role needs permissions for:
 
-- authenticate and push images to ECR;
-- register and describe ECS task definitions;
-- update and describe the ECS service;
-- pass `ecsTaskExecutionRole` to ECS.
+- ECR authentication and image push;
+- ECS task definition registration and service updates;
+- reading ECS service and task definition information;
+- `iam:PassRole` for `ecsTaskExecutionRole`.
 
-The exact permission list depends on whether the project uses an IAM user or role. AWS credentials are stored in GitHub Secrets and never in the repository.
+The ECS task execution role, created by Terraform, is separate from the GitHub Actions deployment role. ECS uses the execution role to pull ECR images and send container logs to CloudWatch.
+
+The drift workflow also assumes `AWS_ROLE_ARN` through OIDC. Its permissions must allow Terraform to read AWS infrastructure and access the S3 state file, lockfile, and previous drift-status object.
 
 ## Terraform and ECS revisions
 
-Terraform creates the initial ECS task definition and service. GitHub Actions then registers a new task definition revision on every deployment.
-
-The Terraform ECS service resource uses:
+Terraform creates the initial task definition and service. GitHub Actions registers a new task definition revision on each deployment. The Terraform ECS service has:
 
 ```hcl
 lifecycle {
@@ -121,29 +102,27 @@ lifecycle {
 }
 ```
 
-Without this rule, a later `terraform apply` could change the service back to the original Terraform revision. Terraform continues to manage the service itself but leaves the deployed application revision under GitHub Actions control.
+This prevents a later Terraform apply from reverting the deployed application revision.
 
 ## First-image behaviour
 
-The initial Terraform task definition points to the `latest` image in the new ECR repository. If the repository is empty, ECS may show a stopped task until the first GitHub Actions deployment pushes a real image and registers a new revision.
+The initial Terraform task definition references the image tag **`bootstrap`**, not `latest`. If the new ECR repository has no such image, an initial ECS task may stop until the first GitHub Actions deployment pushes a real image and registers a new revision.
 
-For the first deployment:
+First deployment order:
 
-1. create the infrastructure with Terraform;
-2. configure the GitHub Secrets and Variables;
-3. push a commit to the `github-actions` branch;
-4. wait for the ECS deployment to become stable.
+1. Apply the bootstrap configuration.
+2. Initialize the main Terraform configuration with the S3 backend and run `terraform apply`.
+3. Configure the GitHub Actions Secrets and Variables.
+4. Push to `github-actions` and wait for ECS to become stable.
 
-If there are no file changes to commit, use an empty commit to start the workflow:
+## EventBridge and drift monitoring
 
-```bash
-git switch github-actions
-git commit --allow-empty -m "ci: trigger first deployment"
-git push origin github-actions
-```
+The `terraform/eventbridge.tf` configuration creates a five-minute EventBridge schedule and an API Destination that invokes `.github/workflows/drift.yml` in `main`. The drift workflow checks out `github-actions`, runs `terraform plan -detailed-exitcode`, and sends Slack notifications when infrastructure status changes.
+
+The GitHub PAT is provided manually when running Terraform and is stored as `GH_EVENTBRIDGE_PAT` for the drift workflow. AWS infrastructure changes are not applied by the drift workflow.
 
 ## Cost considerations
 
-The main running costs come from the Application Load Balancer and the Fargate task. ECR also charges for stored images after any free allowance.
+The ALB and Fargate tasks contribute most of the ongoing cost. ECR storage, CloudWatch, and EventBridge-related usage can also incur charges.
 
-When the environment is only needed temporarily, remove old images and run `terraform destroy` after the demonstration. See [Terraform Infrastructure](07-terraform.md) for the cleanup sequence.
+When decommissioning, review the plan and empty the ECR repository before `terraform destroy` because it uses `force_delete = false`. Keep the separate bootstrap state bucket protected. See [Terraform Infrastructure](07-terraform.md).
