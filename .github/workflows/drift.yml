@@ -40,6 +40,7 @@ jobs:
         env:
           STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
           TF_IN_AUTOMATION: "true"
+          TF_VAR_github_pat: ${{ secrets.GH_EVENTBRIDGE_PAT }}
         shell: bash
         run: |
           set +e
