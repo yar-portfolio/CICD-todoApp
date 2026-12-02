@@ -67,6 +67,12 @@ resource "aws_iam_role_policy" "github_actions_permissions" {
           "iam:ListRolePolicies",
           "iam:GetPolicy",
           "logs:ListTagsForResource",
+          "events:DescribeRule",
+          "events:ListTargetsByRule",
+          "events:ListTagsForResource",
+          "events:DescribeApiDestination",
+          "events:DescribeConnection",
+          "iam:GetRolePolicy",
           "iam:GetPolicyVersion"
         ]
         Resource = "*"
