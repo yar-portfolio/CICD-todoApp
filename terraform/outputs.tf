@@ -18,23 +18,6 @@ output "ansible_controller_public_ip" {
   value       = aws_instance.ansible_controller.public_ip
 }
 
-output "gitlab_iam_user_name" {
-  description = "IAM user used by the GitLab deployment jobs."
-  value       = aws_iam_user.gitlab_ci.name
-}
-
-output "gitlab_aws_access_key_id" {
-  description = "Set this value as AWS_ACCESS_KEY_ID in GitLab CI/CD variables."
-  value       = aws_iam_access_key.gitlab_ci.id
-  sensitive   = true
-}
-
-output "gitlab_aws_secret_access_key" {
-  description = "Set this value as AWS_SECRET_ACCESS_KEY in GitLab CI/CD variables."
-  value       = aws_iam_access_key.gitlab_ci.secret
-  sensitive   = true
-}
-
 output "ecr_repository_url" {
   description = "Set this value as ECR_REPOSITORY_URL in GitLab CI/CD variables."
   value       = aws_ecr_repository.todo.repository_url

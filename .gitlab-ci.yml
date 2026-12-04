@@ -1,4 +1,5 @@
 stages:
+  - drift
   - test
   - build
   - sonarqube-check
@@ -24,10 +25,81 @@ cache:
     - .m2/repository/
     - .sonar/cache/
 
+
+drift-check-job:
+  stage: drift
+
+  image:
+    name: hashicorp/terraform:1.15.5
+    entrypoint: [""]
+
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $DRIFT_CHECK == "true"'
+      when: on_success
+    - when: never
+
+  variables:
+    TF_IN_AUTOMATION: "true"
+
+  before_script:
+    - apk add --no-cache bash curl aws-cli
+    - aws sts get-caller-identity
+
+  script:
+    - |
+      cd terraform
+
+      # Pass the S3 bucket name to Terraform
+      export TF_VAR_tf_state_bucket="$TF_STATE_BUCKET"
+
+      # STEP 1: Initialize Terraform
+      set +e
+
+      terraform init \
+        -input=false \
+        -no-color \
+        -backend-config="bucket=$TF_STATE_BUCKET" \
+        > drift-report.txt 2>&1
+
+      CODE=$?
+
+      # STEP 2: Compare infrastructure
+      if [ "$CODE" -eq 0 ]; then
+        terraform plan \
+          -detailed-exitcode \
+          -input=false \
+          -no-color \
+          >> drift-report.txt 2>&1
+
+        CODE=$?
+      fi
+
+      set -e
+
+      cat drift-report.txt
+
+      # STEP 3: Notify Slack
+      export PLAN_EXIT_CODE="$CODE"
+      bash ../scripts/notify-drift.sh
+
+      # STEP 4: Fail only on real errors
+      if [ "$CODE" -ne 0 ] && [ "$CODE" -ne 2 ]; then
+        exit 1
+      fi
+
+  artifacts:
+    when: always
+    paths:
+      - terraform/drift-report.txt
+    expire_in: 7 days
+
+
 test-job:
   stage: test
   image: maven:3.9.9-eclipse-temurin-21
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $DRIFT_CHECK == "true"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
@@ -48,6 +120,8 @@ build-job:
   stage: build
   image: maven:3.9.9-eclipse-temurin-21
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $DRIFT_CHECK == "true"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
@@ -71,6 +145,8 @@ sonarqube-check-job:
     name: sonarsource/sonar-scanner-cli:latest
     entrypoint: [""]
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $DRIFT_CHECK == "true"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "develop"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - when: never
@@ -103,6 +179,8 @@ push-image-job:
     DOCKER_TLS_VERIFY: "1"
     DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $DRIFT_CHECK == "true"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "main"'
     - when: never
   needs:
@@ -127,6 +205,8 @@ deploy-ecs-job:
     name: amazon/aws-cli:2.17.44
     entrypoint: [""]
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $DRIFT_CHECK == "true"'
+      when: never
     - if: '$CI_COMMIT_BRANCH == "main"'
     - when: never
   needs:
