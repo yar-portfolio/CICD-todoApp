@@ -2,60 +2,91 @@
 
 ## Resources
 
-Terraform creates:
+The Terraform configuration provisions:
 
-- GitLab Runner EC2 and Ansible Controller EC2;
-- security groups;
-- GitLab CI IAM user and access key;
-- GitLab deployment policy;
-- ECS task execution role;
-- ECR repository;
-- ECS cluster, task definition and service;
-- CloudWatch log group;
-- Application Load Balancer, listener and target group.
+- GitLab Runner and Ansible Controller EC2 instances.
+- EC2 security groups and an IAM instance profile for the GitLab Runner.
+- An ECS task execution role.
+- An Amazon ECR repository.
+- An ECS cluster, initial task definition and ECS service.
+- A CloudWatch log group.
+- An Application Load Balancer, listener and target group.
 
-The default VPC and its subnets are used.
+The main Terraform state uses an S3 backend. A separate configuration in `bootstrap/` creates the state bucket with versioning, encryption and public access blocking.
+
+The AWS deployment uses the default VPC and selected subnets.
 
 ## Networking
 
-The Runner polls GitLab over outbound HTTPS. It does not require an inbound GitLab connection.
+The self-hosted GitLab Runner polls GitLab through outbound HTTPS. No inbound GitLab connection to the Runner is required.
 
-SSH to the Runner is allowed from:
+SSH access is limited by the administrator CIDR and the Ansible Controller security group. The Docker daemon port is not publicly exposed.
 
-- `admin_cidr`;
-- the Ansible Controller security group.
-
-No Docker daemon port is exposed.
+The ALB listens on HTTP port `80` and forwards traffic to the ECS container on port `8080`.
 
 ## IAM
 
-The `<project-name>-gitlab-ci` user has no Console password. Its policy allows:
+The GitLab Runner EC2 instance uses an IAM instance profile. IMDSv2 requires tokens, and the instance metadata response hop limit is set to `2` so Docker-executor jobs can obtain temporary credentials.
 
-- ECR authentication and image push;
-- ECS task registration and service update;
-- `iam:PassRole` for the project ECS execution role.
+The Runner IAM role includes permission areas for:
 
-It cannot manage the Terraform infrastructure. The keys remain valid until they are rotated or deleted.
+- reading infrastructure metadata needed by Terraform planning;
+- ECR authentication and publishing application images;
+- ECS task definition registration and service updates;
+- `iam:PassRole` for the ECS task execution role;
+- S3 access to the Terraform state file, state lock and drift status object.
 
-## Deployment
+The ECS task execution role is separate from the Runner role. ECS uses that role to retrieve the image from ECR and send container logs to CloudWatch.
 
-Image URI:
+The current pipeline does not require persistent AWS Access Keys in GitLab CI/CD Variables.
 
-```text
-<account>.dkr.ecr.<region>.amazonaws.com/<repository>:<CI_PIPELINE_IID>
-```
+## Terraform remote state
 
-The deployment script replaces the placeholders in `aws/task-definition-template.json`, creates `aws/task-definition.json`, registers a new revision and updates the service. The generated JSON file is ignored by Git.
+The bootstrap configuration creates the S3 state bucket and keeps its own local Terraform state.
 
-Terraform ignores later changes to the ECS service task definition because GitLab CI owns application revisions.
+The main backend in `terraform/backend.tf` uses:
+
+- **Region:** `us-east-1`
+- **State key:** `todoapp/gitlab-ci/terraform.tfstate`
+- **Encryption:** enabled
+- **State locking:** native S3 lockfile (`use_lockfile = true`)
+
+The bucket name is supplied during `terraform init`. The same bucket stores the previous drift-check result at `todoapp/gitlab-ci/drift-status.txt`.
+
+## Container image
+
+The pipeline pushes the application image to ECR using this format:
+
+`$ECR_REPOSITORY_URL:$CI_PIPELINE_IID`
+
+The number identifies the GitLab pipeline used to build and publish the image.
+
+## ECS deployment
+
+The first Terraform-created task definition references the `latest` image tag. A newly created ECR repository has no image, so the initial ECS task may not start until the first successful deployment.
+
+The GitLab `deploy-ecs-job` runs `scripts/deploy-ecs.sh`. The script:
+
+1. Replaces the placeholders in `aws/task-definition-template.json`.
+2. Generates `aws/task-definition.json` using the image from the current pipeline.
+3. Registers a new task definition revision.
+4. Updates the ECS service to the new revision.
+5. Waits for the service to become stable.
+
+Terraform ignores later changes to the ECS service task definition because application revisions are managed by GitLab CI/CD.
+
+## Infrastructure drift monitoring
+
+The scheduled `drift-check-job` reads the S3 state and compares Terraform configuration against existing AWS resources. The ECS service uses `local.alb_subnet_ids`, matching the ALB subnet selection to avoid incorrect task placement.
+
+A report is saved as a GitLab artifact. The previous `SUCCESS`, `DRIFT` or `FAILURE` status is stored in S3, and Slack is notified when that status changes.
+
+The drift check does not automatically modify AWS resources.
 
 ## Endpoint and cleanup
 
-The ALB listens on port `80` and forwards traffic to port `8080`. The public URL is returned as `application_url`.
+The public application URL is returned by Terraform as `application_url` and provided to the deployment job through `APPLICATION_URL`.
 
-```bash
-cd terraform
-terraform destroy
-```
+Run `terraform plan -destroy` and `terraform destroy` from `terraform/` to remove the main infrastructure.
 
-The ECR repository uses `force_delete = true`, so cleanup also removes stored images. Delete the AWS variables from GitLab after destroying the environment.
+The ECR repository uses `force_delete = true`, so it can be deleted with its images during cleanup. The bootstrap S3 bucket is managed separately and protected against accidental destruction.
