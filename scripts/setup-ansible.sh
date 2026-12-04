@@ -69,3 +69,42 @@ ssh -A -i "$SSH_KEY" \
     'cloud-init status --wait'
 
 
+# STEP 7: Download Ansible code on the Controller
+echo "Updating Ansible code..."
+
+ssh -A -i "$SSH_KEY" "ubuntu@$ANSIBLE_IP" "
+    set -e
+
+    if [ ! -d '$REMOTE_DIR/.git' ]; then
+        git clone --branch gitlab-ci '$REPO_URL' '$REMOTE_DIR'
+    else
+        git -C '$REMOTE_DIR' pull --ff-only origin gitlab-ci
+    fi
+"
+
+
+# STEP 8: Copy inventory to the Controller
+echo "Uploading Ansible inventory..."
+
+scp -i "$SSH_KEY" \
+    "$TEMP_DIR/hosts.ini" \
+    "ubuntu@$ANSIBLE_IP:$REMOTE_DIR/ansible/inventory/hosts.ini"
+
+
+# STEP 9: Run Ansible Playbook
+echo "Running Ansible Playbook..."
+
+printf '%s\n' "$GITLAB_RUNNER_TOKEN" | \
+ssh -A -i "$SSH_KEY" "ubuntu@$ANSIBLE_IP" '
+    set -e
+
+    read -r GITLAB_RUNNER_TOKEN
+    export GITLAB_RUNNER_TOKEN
+
+    cd ~/CICD-todoApp/ansible
+
+    ansible-playbook -i inventory/hosts.ini playbooks/site.yml
+'
+
+echo "GitLab Runner configured successfully!"
+
