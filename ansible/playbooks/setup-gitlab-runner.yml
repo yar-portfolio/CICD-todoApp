@@ -2,6 +2,8 @@
 - name: Configure the self-hosted GitLab Runner
   hosts: gitlab_runners
   become: true
+  vars:
+    gitlab_runner_token: "{{ lookup('ansible.builtin.env', 'GITLAB_RUNNER_TOKEN') }}"
 
   tasks:
     - name: Check that the Runner token was provided

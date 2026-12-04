@@ -5,7 +5,7 @@ resource "aws_instance" "gitlab_runner" {
   subnet_id                   = local.ec2_subnet_id
   vpc_security_group_ids      = [aws_security_group.gitlab_runner.id]
   associate_public_ip_address = true
-  iam_instance_profile = aws_iam_instance_profile.gitlab_runner.name
+  iam_instance_profile        = aws_iam_instance_profile.gitlab_runner.name
 
   root_block_device {
     volume_type = "gp3"
@@ -14,9 +14,9 @@ resource "aws_instance" "gitlab_runner" {
   }
 
   metadata_options {
-    http_enpoint = "enabled"
-    http_tokens = "required"
-    http_put_responce_hop_limit = 2
+    http_endpoint                = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
   }
 
   tags = {
