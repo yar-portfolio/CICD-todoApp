@@ -1,8 +1,10 @@
 # Terraform and Ansible Infrastructure
 
-This guide takes the environment from an empty AWS account configuration to a working CI/CD deployment. Terraform creates the resources, Ansible configures the EC2 hosts, and Jenkins builds and deploys the application.
+This guide takes the environment from an empty AWS account configuration to a working Jenkins CI/CD deployment. Terraform provisions AWS resources, Ansible configures the EC2 hosts, and Jenkins builds and deploys the application.
 
 ## What Terraform creates
+
+The main Terraform configuration provisions:
 
 - Jenkins Controller EC2 instance;
 - Jenkins Agent EC2 instance;
@@ -17,39 +19,40 @@ This guide takes the environment from an empty AWS account configuration to a wo
 - ECS Task Execution IAM role;
 - CloudWatch log group `/ecs/todo-task`.
 
+The separate `bootstrap/` configuration creates the Terraform state S3 bucket and the Jenkins Agent IAM Role with its Instance Profile.
+
 ## What Ansible configures
 
 - Jenkins Controller with Java 21 and Jenkins;
 - Jenkins Agent with Java 21, Maven 3.9.11, Docker, Git, and AWS CLI;
 - SonarQube 10.7 as a systemd service.
 
+Ansible runs on the Ansible Controller EC2, but the setup process is initiated from the local computer through `scripts/setup-ansible.sh`.
+
 ## Deployment scope and trade-offs
 
-The current setup uses:
+The project uses:
 
-- the default VPC;
-- public subnets;
-- public IPv4 addresses for EC2 instances;
-- HTTP instead of HTTPS;
-- an S3 remote backend for the main Terraform state, with a separate local state for bootstrap;
-- manually configured Jenkins credentials;
-- SQLite inside the application container.
+- the default VPC and public subnets;
+- public IPv4 addresses on EC2 instances;
+- HTTP rather than HTTPS for Jenkins, SonarQube, and the ALB;
+- an encrypted S3 backend with native locking for main Terraform state;
+- separate local Terraform state for bootstrap;
+- manual Jenkins, SonarQube, and Slack integration settings after provisioning;
+- SQLite inside the application container without persistent ECS storage.
 
-The environment uses a default VPC, public subnets, HTTP endpoints, and manually configured Jenkins integrations.
-
-The main infrastructure state is stored in S3 with encryption and native state locking.
-
-Bootstrap is managed separately and keeps its own local Terraform state.
+This is a learning environment. AWS resources may incur charges while running.
 
 ## Where to run commands
 
 | Location | Commands |
 |---|---|
-| Local computer | Bootstrap Terraform, main Terraform, scripts/setup-ansible.sh |
-| Ansible Controller | Ansible commands launched automatically by the setup script |
-| Jenkins web interface | Agent, tools, SonarQube, credentials, Slack and Pipeline jobs |
+| Local computer | Bootstrap Terraform, main Terraform, `scripts/setup-ansible.sh` |
+| Ansible Controller | Playbooks launched automatically by the setup script |
+| Jenkins web interface | Nodes, tools, credentials, SonarQube, Slack, and Pipeline jobs |
+| Jenkins Agent | Pipeline build, Docker operations, AWS CLI, Terraform drift check |
 
-Do not run `terraform output` on the Ansible Controller.
+Do not run `terraform output` on the Ansible Controller. The main state is initialized and managed from the local project and accessed by Jenkins during drift checks.
 
 ## Prerequisites
 
@@ -58,29 +61,23 @@ Install on the local computer:
 - Terraform 1.10 or newer;
 - AWS CLI;
 - Git;
-- an SSH client;
-- SSH Agent
+- SSH client and `ssh-agent`.
 
 Prepare AWS access:
 
-1. Configure AWS CLI credentials for the target account.
-2. Use the `us-east-1` region.
-3. Create an EC2 key pair named `todo-app-key` or choose another name.
-4. Save its private key locally as `~/.ssh/todo-app-key.pem`.
-5. Protect the key with `chmod 600 ~/.ssh/todo-app-key.pem`.
-6. Confirm that the region contains a default VPC with at least two default subnets.
-7. Find the public IPv4 address of the local computer and write it as a `/32` CIDR.
+1. Configure AWS CLI access for the target account.
+2. Select AWS region `us-east-1`.
+3. Create an EC2 key pair named `todo-app-key`, or choose another name.
+4. Save the private key locally as `~/.ssh/todo-app-key.pem`.
+5. Protect it with `chmod 600 ~/.ssh/todo-app-key.pem` where supported.
+6. Verify the region has a default VPC and at least two suitable default subnets.
+7. Determine your public IPv4 address as a `/32` CIDR for `admin_cidr`.
 
-The Terraform variable `key_name` must contain the EC2 key pair name, not the `.pem` filename.
-
-If AWS already contains resources with the same names, Terraform cannot create duplicates. Remove resources that are no longer needed or import the existing resources into the current Terraform state. Import examples are available in `docs/06-troubleshooting.md`.
-
+The Terraform `key_name` variable contains the EC2 key pair name, not the `.pem` filename.
 
 ## 1. Bootstrap the infrastructure
 
-Before provisioning the main infrastructure, initialize the bootstrap Terraform configuration.
-
-From the repository root:
+From the repository root, initialize, review, and apply the separate bootstrap configuration:
 
 ```bash
 terraform -chdir=bootstrap init
@@ -89,49 +86,52 @@ terraform -chdir=bootstrap apply
 ```
 
 Bootstrap creates:
-- An S3 bucket for Terraform state.
-- S3 bucket versioning and encryption.
-- S3 public access restrictions.
-- JenkinsInfraRole and its Instance Profile.
-- IAM permissions for Jenkins and Terraform.
 
-Retrieve the generated S3 bucket name:
+- an S3 state bucket with versioning;
+- SSE-S3 encryption and public access restrictions;
+- `JenkinsInfraRole` and its Instance Profile;
+- S3 state and lockfile permissions;
+- broad AWS resource permissions plus restricted `iam:PassRole` for the ECS execution role.
+
+Retrieve the generated bucket name:
 
 ```bash
 terraform -chdir=bootstrap output -raw bucket_name
 ```
 
-Open `terraform/backend.tf` and set the bucket value to the generated S3 bucket name.
+Open `terraform/backend.tf` and set its `bucket` value to the newly created S3 bucket name. This Jenkins branch stores the bucket name directly in the backend configuration.
 
-The main Terraform backend uses:
+The main backend uses:
 
-- Key: `todoapp/terraform.tfstate`
-- Region: `us-east-1`
-- Encryption: enabled
-- S3 state locking: enabled
+- **State key:** `todoapp/terraform.tfstate`;
+- **Region:** `us-east-1`;
+- **Encryption:** enabled;
+- **Native S3 locking:** enabled with `use_lockfile = true`.
 
-Bootstrap keeps its own local Terraform state.
-Back up this state securely and do not commit it to Git.
+Bootstrap keeps a **separate local state**. Back up that state securely and never commit state files or sensitive credentials to Git.
+
+The bootstrap bucket must exist before main Terraform initialization. Do not destroy the bucket while the main state is still required.
 
 ## 2. Create the main infrastructure
 
-Run this section on the local computer.
+Run the following steps on the local computer.
 
-Clone the repository if necessary:
+If necessary, clone the correct repository and switch to the Jenkins branch:
 
 ```bash
 git clone https://github.com/yar-portfolio/CICD-todoApp.git
 cd CICD-todoApp
+git switch main
 ```
 
-Open the Terraform directory and create the local variables file:
+Create the local Terraform variables file:
 
 ```bash
 cd terraform
 cp terraform.tfvars.example terraform.tfvars
 ```
 
-Edit `terraform.tfvars`:
+Edit `terraform.tfvars` to match your environment:
 
 ```hcl
 aws_region = "us-east-1"
@@ -146,15 +146,9 @@ sonarqube_instance_type          = "t3.medium"
 ecs_desired_count = 1
 ```
 
-Example:
+Replace `YOUR_PUBLIC_IP/32` with the real administrator IPv4 CIDR. An example is `203.0.113.10/32`, but do not use an example address in a real deployment.
 
-```hcl
-admin_cidr = "203.0.113.10/32"
-```
-
-Replace the example with the real public IP address of the local computer.
-
-Initialize and validate Terraform:
+Initialize and validate the S3-backed main configuration:
 
 ```bash
 terraform init
@@ -162,86 +156,95 @@ terraform fmt -check
 terraform validate
 ```
 
-Create and review the plan:
+Review and apply the plan:
 
 ```bash
 terraform plan -out=tfplan
-```
-
-Apply it:
-
-```bash
 terraform apply tfplan
-```
-
-Show the created addresses and resource values:
-
-```bash
 terraform output
 ```
 
-The ECR repository is empty after the first `terraform apply`. The ECS task cannot start successfully until Jenkins builds and pushes the first application image. This is expected.
+The first ECS service task may fail while ECR is empty. The initial task definition uses an image tagged `bootstrap`, which is not pushed by Terraform. The first Jenkins deployment will publish a usable image and update the service.
 
-AWS resources can generate charges while they exist. Use the cleanup section at the end of this guide when the environment is no longer needed.
+### Network and task revision configuration
 
+The ALB and ECS Service use the same subnet list, `local.alb_subnet_ids`. This prevents ECS tasks from being placed in Availability Zones not enabled for the ALB.
+
+Main Terraform has `ignore_changes = [task_definition]` on the ECS service. Jenkins creates the application task definition revisions, so later Terraform plans should not roll back the service to its initial revision.
 
 ## 3. Configure EC2 instances using Ansible
 
-The project includes an automated Ansible setup script located at:
+The project includes the automated setup script:
 
-`scripts/setup-ansible.sh`
+```text
+scripts/setup-ansible.sh
+```
 
-Run this script from the local computer after the main Terraform infrastructure has been created.
-
-Load the EC2 SSH private key into the local SSH agent:
+Run it locally after `terraform apply`. First load the EC2 SSH key into the local SSH agent:
 
 ```bash
 eval "$(ssh-agent -s)"
 ssh-add ~/.ssh/todo-app-key.pem
+ssh-add -l
 ```
 
-From the repository root, execute:
+Return to the repository root and execute:
 
 ```bash
+cd ..
 bash scripts/setup-ansible.sh
 ```
 
-The script automatically:
+The script:
 
-1. Reads the EC2 IP addresses from Terraform outputs.
-2. Generates a temporary Ansible inventory.
-3. Connects to the Ansible Controller over SSH.
-4. Waits for cloud-init to finish.
-5. Clones or updates the GitHub repository.
-6. Copies the generated inventory to the Ansible Controller.
-7. Executes `ansible-inventory` and `ansible-playbook`.
+1. Reads `ansible_controller_public_ip`, `jenkins_controller_private_ip`, `jenkins_agent_private_ip`, and `sonarqube_private_ip` from Terraform outputs.
+2. Generates a temporary `hosts.ini` inventory.
+3. Checks the local SSH agent for a loaded identity.
+4. Connects to the Ansible Controller with `ssh -A` and waits for `cloud-init`.
+5. Clones the repository's `main` branch on the Ansible Controller or updates it with a fast-forward pull.
+6. Transfers the generated inventory to `ansible/inventory/hosts.ini` on the Controller.
+7. Runs `ansible-inventory` and `ansible-playbook -i inventory/hosts.ini playbooks/site.yml` from the `ansible/` directory.
 
-Ansible configures:
-- Jenkins Controller.
-- Jenkins Agent.
-- SonarQube server.
+The Ansible playbook configures Jenkins Controller, Jenkins Agent, and SonarQube.
 
-The SSH private key stays on the local computer. SSH Agent Forwarding is used for authentication.
+The private SSH key **stays on the local computer**. SSH agent forwarding lets the trusted Ansible Controller authenticate to the other EC2 hosts without storing the private key there. Do not use agent forwarding through untrusted hosts.
 
-No manual IP address replacement or repository cloning is required on the Ansible Controller.
+A successful setup should end with:
 
-Run the script again if the EC2 instances are recreated.
+```text
+=== Ansible configuration completed ===
+```
+
+Confirm that the script reached the playbook stage; connecting to EC2 or waiting for cloud-init alone does not establish that configuration succeeded.
+
+No manual EC2 IP substitution, inventory editing, or repository cloning is required. Run the setup script again if the EC2 hosts are recreated.
+
+### Ansible working directory
+
+If a playbook needs to be run manually for troubleshooting, execute it on the Ansible Controller from the checked-out project's `ansible/` directory:
+
+```bash
+cd ~/CICD-todoApp/ansible
+ansible-playbook -i inventory/hosts.ini playbooks/site.yml
+```
+
+This ensures Ansible can load the expected `ansible.cfg`, inventory, and `group_vars` files.
 
 ## 4. Finish the Jenkins and SonarQube setup
 
 ### 4.1 Open Jenkins
 
-Run locally from `CICD-todoApp/terraform/`:
+From the local `terraform/` directory:
 
 ```bash
 terraform output -raw jenkins_controller_url
 ```
 
-Open the returned URL in a browser.
+Open the URL in a browser.
 
 ### 4.2 Read the initial Jenkins password
 
-Run locally:
+From the local `terraform/` directory:
 
 ```bash
 ssh -i ~/.ssh/todo-app-key.pem \
@@ -249,47 +252,41 @@ ssh -i ~/.ssh/todo-app-key.pem \
   'sudo cat /var/lib/jenkins/secrets/initialAdminPassword'
 ```
 
-Use the password to complete the Jenkins setup wizard and create the administrator account.
+Use the password to complete the Jenkins setup wizard. Create an administrator account and install:
 
-Install the plugins listed in `docs/04-jenkins-pipeline.md`:
-
-- Pipeline
-- Git
-- SSH Build Agents
-- SonarQube Scanner for Jenkins
-- Credentials Binding
-- Slack Notification
+- Pipeline;
+- Git;
+- SSH Build Agents;
+- SonarQube Scanner for Jenkins;
+- Credentials Binding;
+- Slack Notification.
 
 ### 4.3 Prepare SSH access to the Jenkins Agent
 
-The Ansible playbook creates the `jenkins` user on the Agent and adds the EC2 public key to:
+Ansible creates the `jenkins` user on the Agent and adds the EC2 public key to:
 
 ```text
 /home/jenkins/.ssh/authorized_keys
 ```
 
-This allows the Jenkins Controller to connect to the Agent as the `jenkins` user. No additional SSH configuration is required on the Jenkins Controller.
-
-The public key stays on the Jenkins Agent. The matching private key is added to Jenkins Credentials in the next step.
+This allows the Jenkins Controller to connect using the `jenkins` user when Jenkins has the matching private key stored as a credential.
 
 ### 4.4 Add the Jenkins Agent SSH credential
 
-Open **Manage Jenkins → Credentials → System → Global credentials**.
-
-Create a credential:
+Open **Manage Jenkins → Credentials → System → Global credentials** and create:
 
 - **Kind:** `SSH Username with private key`;
 - **ID:** `jenkins-agent-ssh`;
 - **Username:** `jenkins`;
-- **Private Key:** choose `Enter directly` and paste the content of `~/.ssh/todo-app-key.pem` from the local computer.
+- **Private key:** the matching EC2 private key from the local computer.
 
-Ansible copies the EC2 authorized public key from the Ubuntu account to the Jenkins Agent account, so the corresponding EC2 private key can authenticate as `jenkins`.
+Store the key only in the secured Jenkins Credentials system; do not commit it or include it in screenshots.
 
 ### 4.5 Create the Jenkins Agent node
 
 Open **Manage Jenkins → Nodes → New Node**.
 
-Create a permanent agent with:
+Configure a permanent Agent:
 
 - **Node name:** `jenkins-agent`;
 - **Remote root directory:** `/home/jenkins/agent`;
@@ -300,9 +297,9 @@ Create a permanent agent with:
 - **Credentials:** `jenkins-agent-ssh`;
 - **Host Key Verification Strategy:** `Manually trusted key Verification Strategy`.
 
-Save the node and click **Relaunch agent** if it does not connect automatically. If Jenkins asks whether the Agent should be trusted during the first connection, confirm it from the node page.
+Save the node and select **Relaunch agent** if necessary. When Jenkins requests host-key confirmation, verify the target and accept the correct key. Recreated EC2 instances may have different host keys.
 
-The node must show as online before running the Pipeline.
+The Agent must show **Online** before starting a Pipeline.
 
 ### 4.6 Configure Jenkins tools
 
@@ -323,9 +320,9 @@ Configure Maven:
 Configure SonarQube Scanner:
 
 - **Name:** `sonar8.0`;
-- enable automatic installation and select the available SonarScanner CLI version.
+- select automatic installation of an available SonarScanner CLI version.
 
-The names must exactly match `Jenkinsfile`.
+The names must match `Jenkinsfile` exactly.
 
 ### 4.7 Configure SonarQube
 
@@ -335,24 +332,11 @@ Get the public SonarQube URL locally:
 terraform output -raw sonarqube_url
 ```
 
-Open the URL in a browser. On a new installation, sign in with the default `admin` user and change the default password when prompted.
+Open the URL, sign in, and change the default password on a new installation.
 
-Create a token in SonarQube:
+Generate a SonarQube token under **My Account → Security**. Copy it immediately and create a Jenkins **Secret text** credential with ID `sonar-token`.
 
-1. Open **My Account → Security**.
-2. Enter a token name such as `jenkins`.
-3. Generate the token.
-4. Copy it immediately.
-
-Create the token credential in Jenkins:
-
-1. Open **Manage Jenkins → Credentials → System → Global credentials**.
-2. Select **Add Credentials**.
-3. Choose **Secret text**.
-4. Paste the SonarQube token into **Secret**.
-5. Set **ID** to `sonar-token`.
-
-Get the SonarQube private IP locally:
+Get SonarQube's private IP:
 
 ```bash
 terraform output -raw sonarqube_private_ip
@@ -360,12 +344,11 @@ terraform output -raw sonarqube_private_ip
 
 Open **Manage Jenkins → System → SonarQube servers** and configure:
 
-- enable **Environment variables**;
 - **Name:** `sonarserver`;
 - **Server URL:** `http://SONARQUBE_PRIVATE_IP:9000`;
 - **Server authentication token:** `sonar-token`.
 
-The Jenkins Agent connects to SonarQube over HTTP port `9000`. HTTPS is not configured in this project.
+Jenkins Agent must be able to reach the SonarQube EC2 on TCP port `9000`.
 
 ### 4.8 Add the SonarQube webhook
 
@@ -375,33 +358,28 @@ Get the Jenkins Controller private IP locally:
 terraform output -raw jenkins_controller_private_ip
 ```
 
-In SonarQube, open **Administration → Configuration → Webhooks** and create:
+Create a SonarQube webhook under **Administration → Configuration → Webhooks**:
 
 - **Name:** `jenkins`;
 - **URL:** `http://JENKINS_CONTROLLER_PRIVATE_IP:8080/sonarqube-webhook/`.
 
-The trailing `/` is required.
+Keep the trailing `/`. SonarQube must reach the Jenkins Controller on TCP `8080` for `waitForQualityGate` to finish. The scanner runs on the Agent, but the webhook goes to the Controller.
 
-SonarQube sends the Quality Gate result to the Jenkins Controller because the Controller manages the Pipeline. The Agent only runs the scanner.
+### 4.9 Verify Jenkins AWS authentication
 
+The Jenkins Agent has the `JenkinsInfraRole` IAM Role through its EC2 Instance Profile. Jenkins does not need permanent AWS access keys.
 
-### 4.9 Verify Jenkins IAM Role
-
-The Jenkins Agent receives AWS permissions from the JenkinsInfraRole IAM Role created by bootstrap.
-
-Permanent AWS credentials are not required in Jenkins.
-
-Verify authentication on the Jenkins Agent:
+On the Agent, run:
 
 ```bash
 aws sts get-caller-identity
 ```
 
-The identity should reference the JenkinsInfraRole assumed role.
+Verify that the identity corresponds to the expected assumed role and AWS account.
 
 ## 5. Check account-specific Pipeline values
 
-Run this section locally from `CICD-todoApp/terraform/`:
+From the local `terraform/` directory:
 
 ```bash
 terraform output -raw aws_account_id
@@ -410,17 +388,10 @@ terraform output -raw ecs_cluster_name
 terraform output -raw ecs_service_name
 terraform output -raw ecs_task_execution_role_arn
 ```
-The Jenkins Pipeline automatically retrieves the AWS Account ID using AWS STS.
 
-The ECR Registry URL is generated dynamically.
+The Jenkins Pipeline dynamically retrieves the AWS Account ID through STS. `scripts/deploy-ecs.sh` replaces the account and image placeholders in the task definition template, then registers and deploys a new revision.
 
-During ECS deployment, `scripts/deploy-ecs.sh` also retrieves the AWS Account ID and inserts it into the ECS task definition execution role ARN.
-
-No manual AWS Account ID configuration is required in the Jenkinsfile or ECS task definition template.
-
-The `ecsTaskExecutionRole` must exist in the target AWS account, and JenkinsInfraRole must have permission to pass it using `iam:PassRole`.
-
-The current resource names must remain:
+The current resource names are:
 
 ```text
 ECR repository: todo-app
@@ -430,147 +401,145 @@ Task family: todo-task
 Container: todo
 ```
 
+The Jenkins Agent IAM Role must have permission to pass `ecsTaskExecutionRole` to the ECS service.
+
 ## 6. Create and run the Jenkins Pipeline
 
-In Jenkins, select **New Item → Pipeline**.
+Create a Jenkins **Pipeline** job using **Pipeline script from SCM**:
 
-Configure:
-
-- **Definition:** `Pipeline script from SCM`;
-- **SCM:** `Git`;
+- **SCM:** Git;
 - **Repository URL:** `https://github.com/yar-portfolio/CICD-todoApp.git`;
 - **Branch Specifier:** `*/main`;
 - **Script Path:** `Jenkinsfile`.
 
-Save the job.
+Run it manually once after job creation. The `Jenkinsfile` uses:
 
-The Jenkinsfile uses SCM polling to check the GitHub main branch approximately every three minutes.
+```groovy
+pollSCM('H/3 * * * *')
+```
 
-After creating the Pipeline job, run it manually once to initialize the job and register the trigger.
+This checks the repository for new commits approximately every three minutes. No inbound GitHub webhook is required. Polling is different from the scheduled drift job.
 
-Jenkins can then automatically detect new commits without requiring a public GitHub webhook.
+A successful Pipeline:
 
-Jenkins will:
+1. verifies tools on the Jenkins Agent;
+2. checks out the `main` branch;
+3. tests and packages the application with Maven;
+4. runs Checkstyle and SonarQube analysis;
+5. waits for the Quality Gate webhook;
+6. builds and pushes a versioned Docker image to ECR;
+7. registers a new `todo-task` revision;
+8. updates `todo-ecs-service`;
+9. waits for service stability.
 
-1. run the build on the Jenkins Agent;
-2. verify and package the application;
-3. analyze the code in SonarQube;
-4. wait for the Quality Gate webhook;
-5. build and push the Docker image to ECR;
-6. register a new `todo-task` revision;
-7. update `todo-ecs-service`;
-8. wait until the ECS service becomes stable.
-
-Terraform ignores later changes to the ECS service task definition revision. A future `terraform apply` therefore does not roll the service back to the original revision.
-
+Terraform ignores ECS service task definition changes after Jenkins deployment, preventing a subsequent Terraform plan from rolling back the application revision.
 
 ## Configure Terraform drift monitoring
 
-Create a second Jenkins Pipeline job:
+Create a second Jenkins **Pipeline script from SCM** job:
 
-- Job name: `terraform-drift-check`
-- Definition: Pipeline script from SCM
-- SCM: Git
-- Repository: the same GitHub repository
-- Branch: `*/main`
-- Script Path: `Jenkinsfile.drift`
+- **Job name:** `terraform-drift-check`;
+- **Repository URL:** the same GitHub repository;
+- **Branch Specifier:** `*/main`;
+- **Script Path:** `Jenkinsfile.drift`.
 
-The job checks Terraform configuration every three minutes.
+The drift job uses:
+
+```groovy
+cron('H/3 * * * *')
+```
+
+This runs approximately every three minutes even when there are no new commits. Concurrent drift-check builds are disabled.
 
 ### Terraform admin CIDR credential
 
-Open Jenkins Credentials and create a new Secret text credential:
+Create a Jenkins **Secret text** credential:
 
-- ID: `terraform-admin-cidr`
-- Secret: the same IPv4 CIDR used during the initial Terraform deployment.
+- **ID:** `terraform-admin-cidr`;
+- **Secret:** exactly the administrator IPv4 CIDR used by the active Terraform configuration.
 
-The Pipeline maps this credential to `TF_VAR_admin_cidr`.
+`Jenkinsfile.drift` binds this value to `TF_VAR_admin_cidr`. Different local and Jenkins values can generate false Security Group drift.
+
+### Drift-check results
+
+The job runs:
+
+```bash
+terraform plan -detailed-exitcode -input=false -no-color
+```
+
+- Exit code `0` → Jenkins `SUCCESS`: no changes proposed.
+- Exit code `1` → Jenkins `FAILURE`: Terraform execution error.
+- Exit code `2` → Jenkins `UNSTABLE`: changes proposed.
+
+The complete report is archived as `terraform/drift-report.txt`. This implementation uses `UNSTABLE` deliberately for detected drift; it does not run `terraform apply`.
 
 ### Slack configuration
 
-Create or select the Slack channel:
+Create or select Slack channel `#infra-alerts`.
 
-`#infra-alerts`
+Configure the Jenkins Slack Notification plugin with a Slack App bot token stored in Jenkins Credentials. Set the workspace, credentials, bot-user settings, and channel; test the connection.
 
-Configure the Slack Notification plugin using a Slack App bot token stored in Jenkins Credentials.
+`Jenkinsfile.drift` uses `post { changed { ... } }`: it sends Slack notifications when the **build result changes**, rather than on every check. The notification contains a link to the archived Terraform report.
 
-Configure the Slack workspace, credentials, default channel, and bot-user settings.
+### Line-ending consistency
 
-Test the connection before running the Pipeline.
+The Ansible Controller EC2 user data is generated from `terraform/templates/ansible-controller-user-data.sh.tftpl`.
 
-The drift-check Pipeline:
+Windows CRLF and Linux LF differences can appear as infrastructure changes or even a planned EC2 replacement because `user_data_replace_on_change = true`.
 
-- Runs terraform plan.
-- Stores the report as drift-report.txt.
-- Marks proposed changes as UNSTABLE.
-- Marks Terraform execution errors as FAILURE.
-- Sends Slack notifications when build status changes.
-- Does not automatically run terraform apply.
+The current Terraform code normalizes line endings with `replace(..., "\r\n", "\n")`. The `.gitattributes` file enforces LF for `.tf`, `.tftpl`, and `.sh` files.
+
+When working on Windows, keep these files normalized. Always inspect a plan that proposes replacing EC2 resources; do not automatically apply it.
 
 ## 7. Open the application
 
-After a successful Pipeline, run locally from `CICD-todoApp/terraform/`:
+After a successful Jenkins Pipeline, run locally from `terraform/`:
 
 ```bash
 terraform output -raw application_url
 ```
 
-Open the returned Application Load Balancer URL in a browser.
-
-If the application is unavailable, check the ECS service events, stopped task reason, target group health, and CloudWatch log group `/ecs/todo-task`.
+Open the returned ALB URL. If unavailable, inspect the ECS service events, stopped-task reasons, target group health checks, and CloudWatch log group `/ecs/todo-task`.
 
 ## Data persistence
 
-The application stores SQLite data inside the container at:
+SQLite data is stored inside the running container at `/app/data/TodoList.db`.
 
-```text
-/app/data/TodoList.db
-```
-
-The current ECS task definition does not mount persistent storage. Todo records are lost when the task is replaced or recreated.
-
-Keep:
-
-```hcl
-ecs_desired_count = 1
-```
-
-With multiple tasks, each task would have a separate SQLite database.
+The ECS task definition does not mount persistent storage. New task revisions can replace the application container and its database. Keep `ecs_desired_count = 1`; additional tasks would have separate SQLite databases.
 
 ## Cleanup
 
-Run cleanup commands locally from `CICD-todoApp/terraform/`.
+Run cleanup from the local `terraform/` directory.
 
-The ECR repository uses `force_delete = false`. Delete all images from `todo-app` through the AWS Console before destroying the infrastructure.
+The ECR repository uses `force_delete = false`, so remove Docker images from ECR before destroying the infrastructure.
 
-Review the resources Terraform manages:
+Check the resources tracked in the main state:
 
 ```bash
 terraform state list
 ```
 
-Destroy them:
+Review and run:
 
 ```bash
 terraform destroy
 ```
 
-Confirm the destruction only after reviewing the plan.
-
-After `terraform destroy`, check the AWS Console for manually created resources or resources from a different Terraform state. They are not removed by the current state and may continue to generate charges.
+Confirm the destroy plan before approving it. Manually created AWS resources or resources from other Terraform states are not necessarily removed.
 
 ### Bootstrap cleanup
 
-The main Terraform configuration does not manage the bootstrap S3 bucket or JenkinsInfraRole.
+The main Terraform state does not manage the bootstrap bucket or Jenkins IAM Role. Bootstrap maintains its own local state.
 
-Bootstrap resources are managed by a separate Terraform state.
+Before removing bootstrap resources:
 
-Do not remove the S3 backend while the main infrastructure still depends on it.
+1. Destroy the main infrastructure while its remote state still exists.
+2. Preserve a secure backup of the main and bootstrap states.
+3. Verify that no Terraform client or Jenkins drift job needs the bucket.
+4. Stop or remove the Jenkins drift job so it cannot keep attempting checks against deleted resources.
+5. Carefully review the separate bootstrap destroy plan.
 
-Before cleaning up bootstrap:
-- Destroy the main infrastructure.
-- Back up the S3 Terraform state.
-- Check that no Terraform runner still needs access to the bucket.
-- Review the bootstrap destroy plan carefully.
+The S3 bucket may contain state object versions or lockfiles that must be dealt with appropriately before bucket deletion.
 
-The S3 bucket may need its objects and versions removed before it can be deleted.
+**Do not delete the Terraform backend bucket before destroying the infrastructure it tracks.** Losing state makes future recovery and clean destruction substantially more difficult.

@@ -1,417 +1,419 @@
 # Troubleshooting
 
-This guide covers the most common problems that may appear during the build and deployment process.
+This guide covers problems encountered while configuring the Jenkins implementation and common checks for later deployments. It distinguishes build failures, infrastructure problems, and expected Terraform drift results.
 
-When a Jenkins Pipeline fails, start by opening the failed stage and reading the last lines of its log. They usually show which component needs to be checked.
+Start with the failed Jenkins stage or drift-check build and read the Console Output. For infrastructure issues, also inspect Terraform plans, EC2 service logs, ECS events, and CloudWatch logs.
 
 ## Maven build fails
 
-Check the Java version:
+Verify Java 21 and Maven 3.9 or newer:
 
 ```bash
 java -version
-```
-
-The project requires Java 21.
-
-Check Maven:
-
-```bash
 mvn -version
-```
-
-The project uses Maven 3.9 or newer.
-
-Run the build manually from the project root:
-
-```bash
 mvn clean verify
 ```
 
-If this command also fails, the problem is related to the application build rather than Jenkins.
+Run Maven from the repository root. If verification fails outside Jenkins, investigate the application build before changing Jenkins configuration.
 
 ## JAR file is missing
 
-The Dockerfile expects this file:
+The Dockerfile expects:
 
 ```text
 target/todolist-app-1.0.0.jar
 ```
 
-Create it from the project root:
+Build and verify the artifact:
 
 ```bash
 mvn clean package
-```
-
-Then check that the file exists:
-
-```bash
 ls -l target/todolist-app-1.0.0.jar
 ```
+
+Check that the Maven version, project version, and generated JAR filename match the Dockerfile.
 
 ## Docker image build fails
 
-Check that Docker is running:
+Verify the Docker daemon and JAR artifact:
 
 ```bash
 docker version
-```
-
-Check that the JAR file exists:
-
-```bash
 ls -l target/todolist-app-1.0.0.jar
-```
-
-Try to build the image manually:
-
-```bash
 docker build -t todo-app:local .
 ```
 
-If Jenkins reports a Docker permission error, make sure the `jenkins` user belongs to the `docker` group. Restart the Jenkins Agent after changing the group membership.
+On the Jenkins Agent, check whether the `jenkins` user can access `/var/run/docker.sock`:
+
+```bash
+groups jenkins
+sudo -u jenkins docker version
+```
+
+After updating group membership, reconnect or restart the Agent so new permissions take effect.
+
+**Security:** access to the Docker socket effectively grants very high privileges on the host. Keep Docker builds on the dedicated, trusted Jenkins Agent.
 
 ## Container starts but the application is unavailable
 
-Check whether the container is running:
+Inspect the running container and logs:
 
 ```bash
 docker ps
-```
-
-Read its logs:
-
-```bash
 docker logs CONTAINER_ID
 ```
 
-The application listens on port `8080`. Run it locally with:
+The application listens on port `8080`. For local testing:
 
 ```bash
-docker run --rm -p 8080:8080 todo-app:v1.0
+docker run --rm -p 8080:8080 todo-app:local
 ```
 
-Then open:
-
-```text
-http://localhost:8080
-```
+Open `http://localhost:8080`.
 
 ## Local run fails because the data directory is missing
 
-The application expects a `data/` directory in the project root.
-
-Create it if it is missing:
+The application expects a `data/` directory in the project root:
 
 ```bash
 mkdir -p data
 ```
 
+The repository preserves this directory with `data/.gitkeep`.
+
 ## Terraform reports that a resource already exists
 
-This usually means that a resource with the same name is already present in AWS.
+A resource with the same name may already exist in AWS, but not in the current Terraform state.
 
-Open the AWS Console and find the resource named in the Terraform error. If it belongs to an older deployment and is no longer needed, delete it and run Terraform again:
+Check the AWS account, region, resource name, and `terraform state list`. Do not delete existing resources without confirming ownership and backup requirements.
 
-```bash
-cd terraform
-terraform apply
-```
+If the resource belongs to this environment, consider importing it into Terraform state. Delete an unused resource only when you are certain it is safe to do so.
 
-Do not delete a resource if it contains important data or is used by another project. In that case, it should be imported into Terraform state instead.
+`terraform destroy` removes only resources managed by the state currently in use; manually created resources may remain.
 
-Remember that `terraform destroy` removes only the resources tracked in the current Terraform state. Resources created manually are not removed automatically.
+## Terraform cannot initialize the S3 backend
+
+The main Terraform configuration uses S3 state key `todoapp/terraform.tfstate` in `us-east-1`, with encryption and native lockfile support.
+
+If initialization fails:
+
+- Confirm the bootstrap configuration has been applied.
+- Retrieve the bucket name with `terraform -chdir=bootstrap output -raw bucket_name`.
+- Check that `terraform/backend.tf` names the existing bucket.
+- Verify the AWS identity and its permissions for the state object and `.tflock` file.
+- Use Terraform 1.10 or newer.
+
+Bootstrap keeps a separate **local** state. Back it up securely. Do not delete the S3 backend while the main infrastructure is still managed by it.
+
+Do not run `terraform apply` against an accidentally empty replacement state without first investigating the original state.
 
 ## Terraform cannot delete the ECR repository
 
-Terraform cannot delete the `todo-app` repository while it contains Docker images.
+The `todo-app` repository uses `force_delete = false`. Terraform cannot remove it while Docker images remain.
 
-Delete the images through the AWS Console:
+Open **Amazon ECR → Private repositories → todo-app**, delete images if the environment is being retired, then retry `terraform destroy`.
 
-1. Open **Amazon ECR**.
-2. Open **Private repositories**.
-3. Select `todo-app`.
-4. Select all images and choose **Delete**.
-5. Run `terraform destroy` again.
+Destroy the main infrastructure before considering bootstrap cleanup.
 
+## Automated Ansible setup cannot connect
 
-## Ansible cannot connect to a server
-
-The initial Ansible configuration is automated by `scripts/setup-ansible.sh`.
-
-The script reads EC2 addresses from Terraform outputs, generates the Ansible inventory, and connects to the Ansible Controller using SSH.
-
-The private SSH key remains on the local computer.
-
-Verify that the local SSH agent contains the key:
+Use the repository script rather than manually copying private SSH keys to the Ansible Controller:
 
 ```bash
-ssh-add -l
-```
-
-If necessary, load the key:
-
-```bash
+eval "$(ssh-agent -s)"
 ssh-add ~/.ssh/todo-app-key.pem
-```
-
-Run the automation again from the repository root:
-
-```bash
 bash scripts/setup-ansible.sh
 ```
 
-If the connection still fails, verify:
-- EC2 instances are running.
-- The local SSH key matches the AWS EC2 key pair.
-- SSH Agent Forwarding is available.
-- Security Groups allow the required SSH access.
-- Terraform outputs contain the current IP addresses.
+The script obtains EC2 IP addresses through Terraform outputs, creates a temporary inventory, uses `ssh -A`, updates the repository on the Ansible Controller, transfers the inventory, and runs `ansible-playbook`.
+
+If it fails, verify:
+
+- Terraform state is initialized and the EC2 outputs match current instances.
+- The EC2 key pair matches the local private key.
+- `ssh-add -l` shows a loaded identity.
+- TCP `22` is allowed along the necessary SSH paths.
+- The Ansible Controller has finished `cloud-init`.
+- The local machine permits SSH agent forwarding.
+
+The private key remains on the local computer; it is not copied to the Ansible Controller. Agent forwarding should only be used with a trusted controller.
 
 ## Ansible variable is undefined
 
-Run Ansible commands from the repository `ansible/` directory:
+When troubleshooting manually on the Ansible Controller, run from the repository's `ansible/` directory:
 
 ```bash
 cd ~/CICD-todoApp/ansible
-ansible-playbook playbooks/site.yml
+ansible-playbook -i inventory/hosts.ini playbooks/site.yml
 ```
 
-This allows Ansible to load `ansible.cfg` and the files inside `group_vars/`.
+This allows Ansible to locate `ansible.cfg`, `group_vars/`, and the inventory. Check for spelling mistakes and missing variable files.
 
-If the error remains, check the variable name for spelling mistakes and make sure the required file exists in `group_vars/`.
+The normal deployment path is `bash scripts/setup-ansible.sh`, which changes to the correct directory automatically.
+
+## Jenkins Pipeline waits for an Agent
+
+The main `Jenkinsfile` and `Jenkinsfile.drift` require the label:
+
+```text
+docker-aws-maven
+```
+
+Open **Manage Jenkins → Nodes**. Check that the Agent is online, has the matching label, and is available to accept builds.
+
+If the Agent is offline, investigate SSH connectivity and the node log before changing the Pipeline definition.
+
+## Jenkins cannot connect to the SSH Agent
+
+Open **Manage Jenkins → Nodes → jenkins-agent → Configure**.
+
+Check:
+
+- **Launch method:** `Launch agents via SSH`;
+- **Host:** private IP of Jenkins Agent EC2;
+- **Username:** `jenkins`;
+- **Remote root directory:** `/home/jenkins/agent`;
+- **Credentials:** matching SSH private key;
+- **Security Group:** TCP port `22` from Jenkins Controller;
+- **Host Key Verification Strategy:** `Manually trusted key Verification Strategy`.
+
+After EC2 recreation, the Agent's SSH host key may change. Verify the new host key before accepting it in Jenkins and relaunch the node.
 
 ## Jenkins cannot find Java or Maven
 
-Open **Manage Jenkins → Tools** and check these names:
+In **Manage Jenkins → Tools**, the configured names must be:
 
 - JDK: `JDK21`;
-- Maven: `MAVEN3.9`.
+- Maven: `MAVEN3.9`;
+- SonarQube Scanner: `sonar8.0`.
 
-The names must exactly match the values used in `Jenkinsfile`.
-
-You can also check the tools directly on the Jenkins Agent:
+On the Jenkins Agent check:
 
 ```bash
 java -version
 mvn -version
+docker --version
+aws --version
 ```
 
-## Jenkins cannot connect to the SSH Agent
-
-Open the Jenkins node configuration:
-
-1. Go to **Manage Jenkins → Nodes**.
-2. Open the Jenkins Agent node.
-3. Select **Configure**.
-4. Make sure **Launch method** is set to `Launch agents via SSH`.
-5. Under **Host Key Verification Strategy**, select `Manually trusted key Verification Strategy`.
-6. Save the configuration.
-7. Open the node again and select **Relaunch agent**.
-8. Confirm the Agent host key when Jenkins asks whether it should be trusted.
-
-This strategy allows Jenkins to save the Agent host key during the first successful connection. It is also useful after the Agent EC2 instance is recreated and receives a new host key.
-
-If the connection still fails, check that:
-
-- the host is the Jenkins Agent private IP;
-- the SSH username is `jenkins`;
-- the correct SSH private key is selected in **Credentials**;
-- the remote root directory is `/home/jenkins/agent`;
-- port `22` is allowed from the Jenkins Controller Security Group.
+The `VERIFY AGENT` stage checks these dependencies before building.
 
 ## Jenkins cannot clone the repository
 
-The Pipeline uses:
+The Pipeline checks out the GitHub `main` branch from:
 
 ```text
 https://github.com/yar-portfolio/CICD-todoApp.git
 ```
 
-Check that:
-
-- the repository address is correct;
-- the selected branch is `main`;
-- Git is installed on the Jenkins Agent;
-- the Jenkins Agent has internet access.
+Confirm the repository URL, selected branch, installed Git binary, and outbound internet access from the Agent. The repository is public and does not require Git credentials for normal checkout.
 
 ## SonarQube analysis fails
 
-Open **Manage Jenkins → System → SonarQube servers** and check:
+This Jenkins implementation uses a self-hosted SonarQube EC2 server, not SonarQube Cloud.
 
-- server name: `sonarserver`;
-- server URL uses the SonarQube private IP and port `9000`;
-- the selected SonarQube token is valid.
+Check **Manage Jenkins → System → SonarQube servers**:
 
-Then open **Manage Jenkins → Tools** and check that the SonarQube Scanner name is `sonar8.0`.
+- Server name `sonarserver`;
+- Server URL `http://SONARQUBE_PRIVATE_IP:9000`;
+- Valid `sonar-token` credential.
 
-If SonarQube itself is unavailable, connect to its EC2 instance and check the service:
+Check **Manage Jenkins → Tools** for scanner name `sonar8.0`.
 
-```bash
-sudo systemctl status sonarqube
-```
-
-## Jenkins Agent cannot reach SonarQube
-
-The SonarQube Security Group must allow TCP port `9000` from the Jenkins Agent Security Group.
-
-Check the connection from the Jenkins Agent:
-
-```bash
-curl http://SONARQUBE_PRIVATE_IP:9000/api/system/status
-```
-
-If the command cannot connect, check the SonarQube private IP, the EC2 instance state, and the Security Group rule.
-
-## Quality Gate stage is stuck
-
-SonarQube must send the analysis result back to the Jenkins Controller.
-
-Open **SonarQube → Administration → Configuration → Webhooks** and check this address:
-
-```text
-http://JENKINS_CONTROLLER_PRIVATE_IP:8080/sonarqube-webhook/
-```
-
-Make sure that:
-
-- the address ends with `/`;
-- the Jenkins Controller private IP is correct;
-- the Jenkins Security Group allows port `8080` from the SonarQube Security Group;
-- the latest webhook delivery in SonarQube was successful.
-
-## ECR push fails
-
-Start with the failed Jenkins stage and read its log. Then check the following settings.
-
-
-### 1. Check AWS authentication
-
-On the Jenkins Agent, run:
-
-```bash
-aws sts get-caller-identity
-```
-
-Verify that the returned identity corresponds to the JenkinsInfraRole assumed role.
-
-Check that no manually configured AWS credentials override the EC2 IAM Role.
-
-### 2. Check ECR repository
-
-Verify that the `todo-app` ECR repository exists in `us-east-1`.
-
-### 3. Check IAM permissions
-
-Verify that JenkinsInfraRole has the required permissions for ECR authentication, image upload, and ECS deployment.
-
-## ECS deployment fails
-
-Open **AWS Console → Amazon ECS → Clusters → newcluster → Services → todo-ecs-service**.
-
-The **Events** tab usually explains why the deployment failed. Check the newest message first.
-
-Also check that:
-
-- the `todo-app` image exists in ECR;
-- a new revision appears under **Task definitions → todo-task**;
-- Jenkins has permission to register a task definition and update the ECS service;
-- Jenkins can pass the `ecsTaskExecutionRole` to ECS;
-- the region is `us-east-1`.
-
-If no new task definition revision appears, the problem happened before ECS updated the service. Check the `Deploy to ECS` stage in Jenkins.
-
-## ECS task starts and then stops
-
-Open the ECS service and select the **Tasks** tab. Change the filter to **Stopped** and open the latest task.
-
-Check:
-
-- **Stopped reason**;
-- the container exit code;
-- the message under the container details.
-
-Then open **CloudWatch → Log groups → `/ecs/todo-task`** and read the newest log stream.
-
-Common causes include:
-
-- the application failed to start;
-- the Docker image or tag does not exist in ECR;
-- ECS cannot pull the image;
-- the container does not listen on port `8080`;
-- the load balancer health check fails.
-
-## Application works but Todo data disappears
-
-SQLite data is stored inside the container at:
-
-```text
-/app/data/TodoList.db
-```
-
-The current ECS configuration does not use persistent storage for this directory. When ECS replaces the task, the new container starts with an empty database.
-
-Keep `ecs_desired_count = 1`. If several tasks run at the same time, each task has its own separate database.
-
-## Terraform drift check reports unexpected changes
-
-Open the latest Jenkins drift-check build and download the archived `drift-report.txt`.
-
-Check whether:
-- The same admin_cidr is configured locally and through the Jenkins terraform-admin-cidr credential.
-- The Terraform configuration matches the version used during deployment.
-- EC2 user_data contains unintended differences in line endings.
-- Changes were intentionally made by another deployment process.
-
-Terraform plan can report configuration differences even when no manual AWS changes were made.
-
-The drift-check Pipeline must not automatically apply the proposed changes.
-
-## ECS target is in a disabled Availability Zone
-
-Open:
-
-EC2 → Target Groups → todo-target-group → Targets
-
-A target may show the status `Unused` if its Availability Zone is not enabled for the ALB.
-
-Verify that both ALB and ECS Service use:
-
-`local.alb_subnet_ids`
-
-in `terraform/alb.tf` and `terraform/ecs.tf`.
-
-Apply the corrected Terraform configuration
-instead of manually changing ALB subnets.
-
-## SonarQube service fails to start
-
-Check the systemd service:
+On the SonarQube EC2 instance:
 
 ```bash
 sudo systemctl status sonarqube
 sudo journalctl -u sonarqube -n 100 --no-pager
 ```
 
-Inspect application logs:
+## Jenkins Agent cannot reach SonarQube
+
+The SonarQube Security Group must allow TCP `9000` from the Jenkins Agent Security Group.
+
+Test from the Agent:
 
 ```bash
+curl http://SONARQUBE_PRIVATE_IP:9000/api/system/status
+```
+
+If the connection fails, check the IP address, EC2 instance state, service, and inbound Security Group rule.
+
+## Quality Gate stage is stuck
+
+`waitForQualityGate abortPipeline: true` requires a webhook response from SonarQube to the **Jenkins Controller**.
+
+Configure the webhook under **SonarQube → Administration → Configuration → Webhooks**:
+
+```text
+http://JENKINS_CONTROLLER_PRIVATE_IP:8080/sonarqube-webhook/
+```
+
+The trailing slash is important. Check that SonarQube can reach the Controller on TCP `8080` and inspect the webhook delivery status. Successful scanner execution alone does not complete the Quality Gate step.
+
+## AWS authentication or ECR push fails
+
+On the Jenkins Agent run:
+
+```bash
+aws sts get-caller-identity
+```
+
+The identity should reference `assumed-role/JenkinsInfraRole`.
+
+The role is attached through an EC2 Instance Profile; permanent AWS Access Keys are not needed in Jenkins. Verify that stale environment credentials are not overriding the instance role.
+
+For ECR push problems, check that `todo-app` exists in `us-east-1` and that the role can authenticate to ECR and publish images.
+
+For task definition registration, verify `iam:PassRole` on `ecsTaskExecutionRole`. A role that can push images is not necessarily allowed to register and deploy ECS tasks.
+
+The learning environment uses broad `PowerUserAccess` permissions. Production permissions should be narrowed to least privilege.
+
+## ECS deployment fails
+
+Open **AWS Console → ECS → Clusters → newcluster → Services → todo-ecs-service → Events**.
+
+Check:
+
+- ECR contains the expected image tag, generated from Jenkins `BUILD_NUMBER`.
+- A new revision exists under task definition family `todo-task`.
+- `scripts/deploy-ecs.sh` registered that revision and called `update-service`.
+- Jenkins can pass `ecsTaskExecutionRole`.
+- The region is `us-east-1`.
+
+Pushing the Docker image does not by itself update a running ECS service.
+
+## First ECS task fails before the first Jenkins deployment
+
+The Terraform-created task definition initially references the image tag `bootstrap`, but ECR is empty after the first `terraform apply`.
+
+The initial ECS task may fail to pull the image. Run the first successful Jenkins Pipeline to push a real image, register a new task definition revision, and update the service.
+
+If the failure continues after deployment, inspect ECS events and stopped-task reasons.
+
+## ECS task starts and then stops
+
+Open the ECS service, filter **Tasks** by **Stopped**, and inspect the latest task's stopped reason, container exit code, and message.
+
+Read CloudWatch logs under `/ecs/todo-task`.
+
+Typical problems include missing images, failure to pull an image, an application startup error, the wrong container port, or unhealthy ALB targets.
+
+## ECS target is in a disabled Availability Zone
+
+In **EC2 → Target Groups → todo-target-group → Targets**, a target may display `Unused` when the task's Availability Zone is not enabled for the ALB.
+
+Both `terraform/alb.tf` and `terraform/ecs.tf` now use `local.alb_subnet_ids`, selecting the same subnets for ALB and ECS. Verify that this code is applied before manually changing networking in AWS.
+
+## Application works but Todo data disappears
+
+SQLite data lives inside the container at `/app/data/TodoList.db`. ECS task replacement starts a new container without the previous database because no persistent volume is mounted.
+
+The Terraform configuration uses `ecs_desired_count = 1`. With multiple tasks, each container would have a different SQLite database.
+
+This is a known limitation of the demonstration environment, not a CI/CD deployment error.
+
+## Terraform drift check reports unexpected changes
+
+Open the Jenkins drift-check build and download the archived artifact:
+
+```text
+terraform/drift-report.txt
+```
+
+`Jenkinsfile.drift` runs `terraform plan -detailed-exitcode`, not `terraform apply` or `-refresh-only`.
+
+The Jenkins status mapping is:
+
+- `SUCCESS` — exit code `0`, no changes proposed;
+- `UNSTABLE` — exit code `2`, Terraform proposes changes;
+- `FAILURE` — exit code `1` or another error.
+
+A `UNSTABLE` result means the check detected differences. It does **not** necessarily mean the pipeline malfunctioned.
+
+Investigate the specific resource in the report before applying any changes.
+
+### False drift caused by admin_cidr
+
+Security Group changes may appear when the local `terraform.tfvars` value differs from the Jenkins `terraform-admin-cidr` Secret text credential.
+
+`Jenkinsfile.drift` maps the credential to `TF_VAR_admin_cidr`. Keep it equal to the effective value used during provisioning.
+
+Changing an administrator's public IP intentionally changes the desired Security Group rule, so review the security implications before updating the credential.
+
+### False drift caused by CRLF and LF
+
+Windows and Linux can produce different line endings in EC2 user data. Since `terraform/ec2.tf` sets `user_data_replace_on_change = true` for the Ansible Controller, a change in user data can cause Terraform to propose replacing that EC2 instance.
+
+The current code normalizes the template:
+
+```hcl
+user_data = replace(
+  templatefile("${path.module}/templates/ansible-controller-user-data.sh.tftpl", {}),
+  "\r\n",
+  "\n"
+)
+```
+
+The repository `.gitattributes` also enforces LF endings for `.tf`, `.tftpl`, and `.sh` files.
+
+Avoid `ignore_changes = [user_data]` as a general workaround; it would hide legitimate configuration changes from drift detection.
+
+If Terraform still proposes replacement, inspect the full plan before applying it. A previously created EC2 instance can differ from the normalized user data and may require an explicitly reviewed one-time replacement.
+
+## Drift-check Slack notifications are missing or repeated
+
+`Jenkinsfile.drift` uses `post { changed { ... } }` with the Slack Notification plugin.
+
+The pipeline sends notifications only when the **Jenkins build result changes** between runs, for example:
+
+- `SUCCESS → UNSTABLE`;
+- `UNSTABLE → SUCCESS`;
+- `SUCCESS → FAILURE`.
+
+Check the Slack plugin integration, bot token in Jenkins Credentials, configured workspace, and channel `#infra-alerts`.
+
+A repeated `UNSTABLE` result does not send a new message every three minutes. The Slack message links to the archived Terraform report.
+
+## Jenkins trigger does not run as expected
+
+The main `Jenkinsfile` uses `pollSCM('H/3 * * * *')`, which starts builds after detecting source changes. `Jenkinsfile.drift` uses `cron('H/3 * * * *')`, which schedules checks whether or not the source changed.
+
+These triggers are not interchangeable. The hash `H` distributes the schedule and does not guarantee an exact wall-clock execution time.
+
+After creating a Pipeline job, run it manually once to load its definition and trigger settings. An inbound GitHub webhook is not required for the main job.
+
+## SonarQube service fails to start
+
+Check the service and logs:
+
+```bash
+sudo systemctl status sonarqube
+sudo journalctl -u sonarqube -n 100 --no-pager
 sudo tail -n 50 /opt/sonarqube/logs/sonar.log
 sudo tail -n 50 /opt/sonarqube/logs/es.log
 ```
 
-Check Java compatibility, available memory, kernel settings, file limits, and service ownership.
+Check Java compatibility, memory, kernel settings, file limits, and service ownership before restarting the process.
 
-Fix the underlying issue before restarting the service.
+## Shell script executable permission is missing on Windows
+
+Git Bash may not preserve the expected Git executable bit when running `chmod +x` on Windows.
+
+Run the setup script explicitly through Bash:
+
+```bash
+bash scripts/setup-ansible.sh
+```
+
+If Git needs to record the executable bit:
+
+```bash
+git update-index --chmod=+x scripts/setup-ansible.sh
+```
+
+Running `bash script.sh` does not require the script's executable bit.
 
 ## Screenshot safety check
 
-Before committing screenshots, make sure they do not show:
-
-- AWS access keys or secret keys;
-- SonarQube or Jenkins tokens;
-- passwords;
-- private SSH keys;
-- session cookies;
-- personal information.
+Before committing screenshots, verify that they do not contain AWS credentials, SonarQube or Jenkins tokens, Slack credentials, passwords, SSH private keys, session cookies, Terraform state content, or personal information.

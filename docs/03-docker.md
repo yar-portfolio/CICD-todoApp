@@ -25,7 +25,7 @@ target/todolist-app-1.0.0.jar
 ## Build the image
 
 ```bash
-docker build -t todo-app:local .
+docker build -t todo-app:v1.0 .
 ```
 
 Confirm that the image exists:
@@ -37,7 +37,7 @@ docker images todo-app
 ## Run the container
 
 ```bash
-docker run --rm -p 8080:8080 todo-app:local
+docker run --rm -p 8080:8080 todo-app:v1.0
 ```
 
 Open:
@@ -67,6 +67,7 @@ Stop and remove it when finished:
 docker stop todo-app
 docker rm todo-app
 ```
+
 ## Jenkins image flow
 
 The Jenkins Pipeline uses the `Build and Push to ECR` stage to build and publish the application image.
@@ -79,7 +80,23 @@ The stage performs the following operations:
 4. Builds the Docker image from the repository Dockerfile.
 5. Pushes the image to ECR using the Jenkins `BUILD_NUMBER` as the image tag.
 
-The image tag identifies the build associated with each ECS task definition revision.
+The image tag identifies the build associated with each ECS task definition revision. Jenkins does not rely on a mutable `latest` tag for application delivery.
+
+## Docker permissions on the Jenkins Agent
+
+Docker runs on the dedicated Jenkins Agent EC2 instance, not on the Jenkins Controller.
+
+The user executing the Pipeline must be able to access the Docker daemon. If the build fails with a permission error for `/var/run/docker.sock`, check Docker and the user's group membership on the Agent:
+
+```bash
+sudo systemctl status docker
+groups jenkins
+sudo -u jenkins docker version
+```
+
+After adjusting group membership, restart the relevant Jenkins Agent process or reconnect the Agent so the new group permissions take effect.
+
+Membership in the `docker` group provides highly privileged access to the host. Use a dedicated, trusted Jenkins Agent rather than granting Docker access to arbitrary users or jobs.
 
 ## Expected result
 
