@@ -68,6 +68,18 @@ If the analysis is submitted but the job fails while waiting for the result, ins
 
 `SONAR_HOST_URL` is not used in this branch.
 
+### SonarQube Cloud returns HTTP 403
+
+The `build-test-scan` job does not use the `production` GitHub Environment. A `SONAR_TOKEN` stored only as a `production` Environment Secret is therefore not available to this job.
+
+Check:
+
+- `SONAR_TOKEN` exists under Repository Secrets and is accessible to the validation job;
+- `SONAR_ORGANIZATION` and `SONAR_PROJECT_KEY` match the SonarQube Cloud project;
+- the token has analysis permissions for that project.
+
+Environment Secrets and Repository Secrets have different availability rules.
+
 ## Quality Gate fails
 
 Open SonarQube Cloud and review the failed condition, such as new issues, coverage, or incomplete analysis. Deployment is intentionally blocked when the Quality Gate fails.
@@ -82,17 +94,20 @@ The validation job uploads artifact `todolist-app-1.0.0` from `target/*.jar`. Th
 
 ## AWS OIDC authentication fails
 
-The deployment and drift workflows use OIDC, not stored AWS access keys.
+The deployment and drift workflows authenticate to AWS through GitHub OIDC, using temporary STS credentials rather than stored AWS access keys.
+
+The IAM trust policy is defined in `bootstrap/github-oidc.tf`. The deployment workflow uses the `production` GitHub Environment, while the drift workflow is dispatched from `main`.
 
 Check:
 
-- GitHub Variable `AWS_ROLE_ARN` matches the intended IAM role.
-- GitHub Variable `AWS_REGION` matches the AWS region (`us-east-1`).
-- The role's trust policy allows OIDC assumptions from the correct GitHub repository and workflow context.
-- The workflow has `id-token: write` permission.
-- The AWS IAM role exists and has the permissions needed by the job.
+- GitHub Variable `AWS_ROLE_ARN` points to the expected role.
+- GitHub Variable `AWS_REGION` is correct (`us-east-1`).
+- The workflow requests `id-token: write`.
+- The trust policy's `sub` condition matches the actual repository identity and the workflow context (`environment:production` or `ref:refs/heads/main`).
+- The OIDC audience (`aud`) is `sts.amazonaws.com`.
+- The GitHub Environment restrictions and role permissions match the workflow.
 
-The `Configure AWS Credentials` step must succeed before ECR, ECS, or Terraform operations can use AWS credentials.
+If `AssumeRoleWithWebIdentity` fails, compare the actual GitHub OIDC claims with the trust policy rather than guessing the subject format. The `Configure AWS Credentials` step must succeed before AWS operations can run.
 
 ## ECR image push fails
 
@@ -102,6 +117,23 @@ Open the `Login to Amazon ECR` and `Build, tag and push image to ECR` logs. Chec
 - GitHub Variable `ECR_REPOSITORY` is `todo-app`;
 - the AWS role has ECR login and image-push permissions;
 - the Docker build succeeds after artifact download.
+
+### ECR returns HTTP 403 during image publishing
+
+Docker can upload image layers and still fail while publishing or checking the manifest.
+
+Check the IAM policy defined in `bootstrap/github-oidc.tf`. The ECR permissions include:
+
+- `ecr:GetAuthorizationToken`
+- `ecr:BatchCheckLayerAvailability`
+- `ecr:InitiateLayerUpload`
+- `ecr:UploadLayerPart`
+- `ecr:CompleteLayerUpload`
+- `ecr:PutImage`
+- `ecr:BatchGetImage`
+- `ecr:GetDownloadUrlForLayer`
+
+After changing the IAM policy, apply the bootstrap Terraform configuration before rerunning the deployment workflow.
 
 ## ECS task definition registration fails
 
@@ -132,6 +164,8 @@ If a later deployment fails, check that the new image exists and that `ecsTaskEx
 
 Check the running ECS task, ALB target health, target group port `8080`, health path `/`, security group rules from the ALB, listener port `80`, and CloudWatch Logs. Use the Terraform `application_url` output to open the app.
 
+If an ALB target is shown as `Unused`, check the Availability Zones and subnets assigned to the ALB and ECS service. The ECS service uses `local.alb_subnet_ids` in `terraform/ecs.tf` so that tasks run within ALB-enabled zones.
+
 ## Terraform initialization fails
 
 The main Terraform configuration uses an S3 backend. The bucket is created by `bootstrap/` and its name is supplied manually at initialization.
@@ -151,6 +185,20 @@ Check that the correct state bucket and key are configured, the AWS account is c
 
 If a resource already exists outside the state, determine whether it should be imported rather than recreated. Never delete resources without verifying ownership.
 
+### Terraform state bucket is missing
+
+If Terraform reports `NoSuchBucket`, check whether the original S3 backend bucket still exists and whether its state object can be recovered through S3 versioning or another verified backup.
+
+A changed bucket name can be applied to the local backend configuration using:
+
+```bash
+terraform init -reconfigure -backend-config="bucket=NEW_BUCKET_NAME"
+```
+
+This command changes the backend connection; it does not recreate lost infrastructure state. Do not run `terraform apply` against an empty replacement state while the existing infrastructure is still running.
+
+If a verified state backup such as `errored.tfstate` is available, inspect it and confirm that it corresponds to the correct account and resources before any recovery procedure. Do not publish state files or tokens.
+
 ## Terraform plan requests `github_pat`
 
 The EventBridge configuration declares a required, sensitive Terraform variable named `github_pat`. Supply it locally as an environment variable:
@@ -163,6 +211,12 @@ unset TF_VAR_github_pat
 ```
 
 For the automated drift workflow, the same token value is stored in GitHub Secret `GH_EVENTBRIDGE_PAT`, which is mapped to `TF_VAR_github_pat`.
+
+### Terraform detects an unexpected EventBridge Connection change
+
+A Terraform plan may propose updating `aws_cloudwatch_event_connection.github_drift` if the PAT passed locally differs from `GH_EVENTBRIDGE_PAT` in GitHub Actions.
+
+Keep the token values consistent when rotating or configuring the EventBridge API Connection. Do not print token values or retrieve them from Terraform state for routine troubleshooting.
 
 ## Drift workflow does not start
 
@@ -177,6 +231,8 @@ Check:
 5. The EventBridge IAM role can invoke the API Destination.
 6. `drift.yml` exists in `main` and declares `workflow_dispatch`.
 
+A direct GitHub API dispatch returning HTTP `204` confirms that the token and request work independently of EventBridge. It does not confirm the EventBridge Connection or API Destination is healthy.
+
 ## Drift workflow fails
 
 Open the GitHub Actions run and download its `terraform-drift-RUN_NUMBER` artifact. Reports are retained for seven days.
@@ -189,7 +245,13 @@ Check:
 - Terraform permissions to read AWS resources;
 - Terraform exit codes: `0` = no changes, `2` = changes detected, `1` = error.
 
-A workflow failure caused by exit code `2` is expected when drift is detected. The workflow reports differences but does not run `terraform apply`.
+Terraform exit code `2` means drift was detected and does not fail the workflow by itself. The final exit-code check fails for Terraform execution errors (`1`) or unexpected codes. A successful drift-check run can therefore report either `SUCCESS` or `DRIFT`.
+
+Review the report artifact to identify the actual result. The workflow never runs `terraform apply`. Separate failures, such as Slack delivery errors, can still fail the job.
+
+### Drift check cannot read CloudWatch resource tags
+
+If the AWS provider reports `AccessDenied` for `logs:ListTagsForResource`, verify the read permissions of `GitHubActionsRole` in `bootstrap/github-oidc.tf`. After updating the policy, apply the bootstrap Terraform configuration and rerun the check.
 
 ## Slack notification is missing
 
@@ -202,6 +264,28 @@ s3://TF_STATE_BUCKET/todoapp/github-actions/drift-status.txt
 The notification script sends a message only when the status changes between `SUCCESS`, `DRIFT`, and `FAILURE`. Repeated checks with the same status intentionally do not generate more Slack messages.
 
 Check that the GitHub Actions AWS role can read and write this S3 object and that the webhook accepts the POST request.
+
+### Initial drift status object is missing
+
+On the first drift check, the status object may not exist. `scripts/notify-drift.sh` initializes the previous status as `UNKNOWN` and writes the current result to S3 after sending a status-change notification.
+
+The current script also treats other S3 read failures as `UNKNOWN`. If the object should already exist, inspect the logs for `AccessDenied` or network errors rather than assuming it is a first run.
+
+## Local Terraform cannot start on Windows
+
+Windows Application Control can block a package-manager shim even when the underlying Terraform binary is valid.
+
+If Git Bash or PowerShell reports `Permission denied`, inspect Windows Event Viewer for code-integrity events and verify the location and signature of the Terraform executable.
+
+For Chocolatey installations, a shell-specific workaround may be to put the trusted Terraform tools directory before the Chocolatey shim in `PATH`:
+
+```bash
+export PATH="/c/ProgramData/chocolatey/lib/terraform/tools:$PATH"
+hash -r
+terraform version
+```
+
+Do not disable Windows security controls solely to run Terraform.
 
 ## `terraform destroy` cannot delete ECR
 

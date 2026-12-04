@@ -37,6 +37,8 @@ Internet → ALB port 80 → ECS task port 8080
 
 The load balancer security group allows public HTTP. The ECS task security group accepts port `8080` only from the load balancer security group. The service assigns public task IPs because it uses the default VPC without a NAT gateway.
 
+The ECS service uses `local.alb_subnet_ids` in `terraform/ecs.tf`, keeping task placement within the Availability Zones enabled for the Application Load Balancer.
+
 ## Image publishing
 
 After validation and the SonarQube Cloud Quality Gate pass, the deployment job authenticates to ECR, builds the Docker image, and pushes it using the GitHub Actions run number:

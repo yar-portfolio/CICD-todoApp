@@ -117,6 +117,17 @@ export TF_VAR_github_pat
 
 Do not save the token in source files or commit it to the repository. Protect Terraform state because provider-managed secret material may be reflected in state.
 
+### Consistent PAT configuration
+
+The EventBridge API Connection is managed by `terraform/eventbridge.tf`. Local Terraform operations and automated drift checks must use the same PAT value:
+
+- **Local Terraform:** `TF_VAR_github_pat`
+- **GitHub Actions:** Repository Secret `GH_EVENTBRIDGE_PAT`
+
+Using different values can cause Terraform to propose an unexpected change to `aws_cloudwatch_event_connection.github_drift` even when the AWS infrastructure has not otherwise changed.
+
+When rotating the PAT, update the local environment and the GitHub Secret consistently. Do not store the token in Git, display it in logs, or expose Terraform state.
+
 ## Create or update the infrastructure
 
 After bootstrap, initialize the main backend, configure the PAT, and run Terraform:
@@ -250,7 +261,7 @@ The drift workflow is stored in **`main`**. It checks out **`github-actions`**, 
 4. It runs `terraform plan -detailed-exitcode` and saves the output as `terraform/drift-report.txt`.
 5. The report is uploaded as `terraform-drift-RUN_NUMBER`, retained for seven days.
 6. `scripts/notify-drift.sh` compares the current and previous status and sends Slack a message if the status changed.
-7. The workflow reports failure if Terraform returns a nonzero exit code.
+7. The workflow's final exit-code check fails only when Terraform returns an execution error or unexpected exit code. Detected drift (`2`) does not fail the workflow by itself.
 
 ### Terraform exit codes
 
@@ -259,6 +270,10 @@ The drift workflow is stored in **`main`**. It checks out **`github-actions`**, 
 | `0` | No changes detected | `SUCCESS` |
 | `2` | Infrastructure changes detected | `DRIFT` |
 | `1` or another error | Terraform failed | `FAILURE` |
+
+Exit code `2` is a successful detection of infrastructure changes, not a Terraform execution failure. A green workflow does not necessarily mean the infrastructure is drift-free; inspect the plan artifact for the actual result. Slack notification or other step failures can also cause the job to fail independently of the Terraform exit code.
+
+The drift workflow never runs `terraform apply` and does not automatically change AWS infrastructure.
 
 The notification script stores the last status at:
 

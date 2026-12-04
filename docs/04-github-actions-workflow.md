@@ -41,6 +41,8 @@ permissions:
 
 The `deploy` job is assigned to the `production` GitHub environment. Its AWS role is configured through the `AWS_ROLE_ARN` GitHub Variable.
 
+The IAM OIDC trust policy in `bootstrap/github-oidc.tf` allows separate subjects for deployments from the `production` environment and drift checks from the `main` branch. The trust policy also validates the `sts.amazonaws.com` audience. Repository identifiers and environment restrictions must match the actual GitHub OIDC claims.
+
 ## Job 1: `build-test-scan`
 
 ### Checkout and Java setup
@@ -121,7 +123,7 @@ It then:
 4. Runs `terraform plan -detailed-exitcode`.
 5. Uploads `terraform-drift-RUN_NUMBER` as an artifact retained for seven days.
 6. Runs `scripts/notify-drift.sh` to notify Slack only when the status changes.
-7. Marks the workflow failed if the Terraform exit code is not `0`.
+7. Marks the workflow as failed when Terraform returns an execution error or unexpected exit code. Detected drift (`2`) does not fail the workflow by itself.
 
 Terraform exit codes are `0` (no changes), `2` (changes detected), and `1` (error). Drift detection does **not** execute `terraform apply`.
 
@@ -166,7 +168,7 @@ The same GitHub PAT is passed locally to Terraform through `TF_VAR_github_pat` a
 
 A successful application deployment confirms that the Java build, quality checks, artifact transfer, ECR push, ECS task definition registration, and ECS service update completed.
 
-A successful drift-check run with Terraform exit code `0` confirms no changes were detected at the time of that check. A detected drift (`2`) or execution failure marks the workflow failed and is recorded in its report artifact.
+A successful drift-check workflow can mean either no infrastructure changes (`0`) or detected drift (`2`). Terraform execution errors (`1` or an unexpected exit code) cause the final exit-code check to fail. Other steps, including Slack notification delivery, can fail independently. Review the Terraform report artifact to confirm the actual infrastructure status.
 
 ## References
 

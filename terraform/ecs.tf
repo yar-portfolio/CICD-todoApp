@@ -84,7 +84,7 @@ resource "aws_ecs_service" "todo" {
   }
 
   lifecycle {
-    # Jenkins registers a new task definition revision after every build.
+    # GitHubActions registers a new task definition revision after every build.
     # Terraform must not roll the service back to its original revision.
     ignore_changes = [task_definition]
   }
